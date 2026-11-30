@@ -1,0 +1,36 @@
+[package]
+name = "celer-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Thread-per-core Lean SIMD HTTP/1.1 & Hyper HTTP/2 load generation engine with TSC pacing and CO correction"
+
+[dependencies]
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+celer-core.workspace = true
+celer-metrics.workspace = true
+chrono.workspace = true
+core_affinity.workspace = true
+hickory-resolver.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httparse.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+quanta.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+celer-server.workspace = true

@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/celer-core",
+    "crates/celer-metrics",
+    "crates/celer-engine",
+    "crates/celer-server",
+    "crates/celer-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.metadata.blaze]
+# Pin to a verified stable Blaze release (0.YYYYMMDD.N) for fast local incremental builds:
+# https://github.com/indexable-inc/blaze
+version = "0.20261127.0"
+
+[workspace.dependencies]
+celer-core = { path = "crates/celer-core" }
+celer-metrics = { path = "crates/celer-metrics" }
+celer-engine = { path = "crates/celer-engine" }
+celer-server = { path = "crates/celer-server" }
+
+arc-swap = "1"
+async-trait = "0.1"
+axum = "0.7"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+core_affinity = "0.8"
+hdrhistogram = { version = "7", default-features = false, features = ["serialization"] }
+hickory-resolver = "0.24"
+http = "1"
+http-body-util = "0.1"
+httparse = "1"
+humantime = "2"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "client-legacy"] }
+libc = "0.2"
+mimalloc = { version = "0.1", default-features = false }
+quanta = "0.12"
+rand = { version = "0.8", features = ["small_rng"] }
+rtrb = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.5", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+url = { version = "2", features = ["serde"] }
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

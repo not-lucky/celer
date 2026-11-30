@@ -1,0 +1,125 @@
+use celer_core::{CelerError, TlsConfig, TlsVersion};
+use rustls::client::Resumption;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use std::sync::Arc;
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+/// Pre-built TLS connector and SNI `ServerName` backed by `rustls` + `aws-lc-rs`.
+#[derive(Clone)]
+pub struct TlsContext {
+    pub connector: TlsConnector,
+    pub server_name: ServerName<'static>,
+}
+
+impl TlsContext {
+    /// Builds a `TlsContext` for `url` using `aws-lc-rs` hardware-accelerated crypto and optional ALPN.
+    pub fn build(
+        url: &Url,
+        tls_cfg: &TlsConfig,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Self, CelerError> {
+        let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+
+        let versions: Vec<&'static rustls::SupportedProtocolVersion> =
+            match (tls_cfg.min_version, tls_cfg.max_version) {
+                (Some(TlsVersion::Tls13), _) => vec![&rustls::version::TLS13],
+                (_, Some(TlsVersion::Tls12)) => vec![&rustls::version::TLS12],
+                _ => vec![&rustls::version::TLS13, &rustls::version::TLS12],
+            };
+
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&versions)
+            .map_err(|e| CelerError::InvalidConfig(format!("invalid TLS protocol config: {e}")))?;
+
+        let mut config = if tls_cfg.insecure {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
+                .with_no_client_auth()
+        } else {
+            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            builder.with_root_certificates(roots).with_no_client_auth()
+        };
+
+        config.alpn_protocols = alpn_protocols;
+
+        if tls_cfg.session_resumption {
+            config.resumption = Resumption::in_memory_sessions(1024);
+        } else {
+            config.resumption = Resumption::disabled();
+        }
+
+        let host_str = tls_cfg
+            .sni
+            .as_deref()
+            .or_else(|| url.host_str())
+            .ok_or_else(|| CelerError::InvalidConfig(format!("URL '{url}' missing host for SNI")))?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+
+        let server_name = ServerName::try_from(host_str.to_string()).map_err(|e| {
+            CelerError::InvalidConfig(format!("invalid TLS SNI server name '{host_str}': {e}"))
+        })?;
+
+        Ok(Self {
+            connector: TlsConnector::from(Arc::new(config)),
+            server_name,
+        })
+    }
+}
+
+/// Custom certificate verifier used only when `--insecure` is explicitly requested.
+#[derive(Debug)]
+struct InsecureVerifier;
+
+impl ServerCertVerifier for InsecureVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}

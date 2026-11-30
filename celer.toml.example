@@ -1,0 +1,30 @@
+[guardrails]
+allow_hosts = ["localhost", "127.0.0.1", "::1"]
+max_rate = 50000
+max_concurrency = 2000
+max_duration = "10m"
+
+[defaults]
+warmup = "2s"
+timeout = "10s"
+drain_timeout = "2s"
+http2 = false
+co_correction = true
+
+[thresholds]
+fail_if = ["p99 > 250ms", "error_rate > 0.01"]
+
+[profiles.smoke]
+concurrency = 10
+duration = "10s"
+warmup = "1s"
+
+[profiles.stress]
+rate = 25000
+duration = "1m"
+warmup = "5s"
+engine = "lean"
+
+[profiles.soak]
+rate = 5000
+duration = "0s"

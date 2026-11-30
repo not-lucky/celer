@@ -1,0 +1,23 @@
+[package]
+name = "celer-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-throughput embedded Axum echo, delay, and fault-injection target server for Celer"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+celer-core.workspace = true
+http.workspace = true
+humantime.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower = "0.5"
