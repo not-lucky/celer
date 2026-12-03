@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Phase:** Phase 1
-- **Spec Reference:** `02-load-models-and-pacing.md`
 
 ## Context
 

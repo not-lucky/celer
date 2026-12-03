@@ -6,7 +6,13 @@ use quanta::Clock;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 use url::Url;
+
+struct CachedEntry {
+    addrs: Vec<SocketAddr>,
+    valid_until: Option<Instant>,
+}
 
 /// Lock-free DNS resolver and cache backed by `hickory-resolver` + `arc-swap`.
 pub struct DnsCache {
@@ -14,8 +20,9 @@ pub struct DnsCache {
     port: u16,
     cache_mode: DnsCacheMode,
     ip_preference: IpPreference,
-    resolver: TokioAsyncResolver,
-    addrs: ArcSwap<Vec<SocketAddr>>,
+    static_addr: Option<SocketAddr>,
+    resolver: Option<TokioAsyncResolver>,
+    addrs: ArcSwap<CachedEntry>,
     rr_cursor: AtomicUsize,
     guardrails: Guardrails,
 }
@@ -44,6 +51,25 @@ impl DnsCache {
                 |ov| (ov.target_host.clone(), ov.target_port),
             );
 
+        if let Ok(ip) = target_host.parse::<IpAddr>() {
+            guardrails.validate_resolved_ip(ip)?;
+            let addr = SocketAddr::new(ip, target_port);
+            return Ok(Arc::new(Self {
+                host: target_host,
+                port: target_port,
+                cache_mode: dns_config.cache_mode,
+                ip_preference: dns_config.ip_preference,
+                static_addr: Some(addr),
+                resolver: None,
+                addrs: ArcSwap::from_pointee(CachedEntry {
+                    addrs: vec![addr],
+                    valid_until: None,
+                }),
+                rr_cursor: AtomicUsize::new(0),
+                guardrails: guardrails.clone(),
+            }));
+        }
+
         let resolver = build_resolver(dns_config)?;
 
         let cache = Arc::new(Self {
@@ -51,8 +77,12 @@ impl DnsCache {
             port: target_port,
             cache_mode: dns_config.cache_mode,
             ip_preference: dns_config.ip_preference,
-            resolver,
-            addrs: ArcSwap::from_pointee(Vec::new()),
+            static_addr: None,
+            resolver: Some(resolver),
+            addrs: ArcSwap::from_pointee(CachedEntry {
+                addrs: Vec::new(),
+                valid_until: None,
+            }),
             rr_cursor: AtomicUsize::new(0),
             guardrails: guardrails.clone(),
         });
@@ -63,36 +93,67 @@ impl DnsCache {
         Ok(cache)
     }
 
+    /// Returns pre-resolved socket addresses when static or TTL-cached (for sync epoll workers).
+    pub fn cached_addrs(&self) -> Option<Vec<SocketAddr>> {
+        if let Some(addr) = self.static_addr {
+            return Some(vec![addr]);
+        }
+        if self.cache_mode == DnsCacheMode::Ttl {
+            let guard = self.addrs.load();
+            if !guard.addrs.is_empty() {
+                return Some(guard.addrs.clone());
+            }
+        }
+        None
+    }
+
     /// Resolves a `SocketAddr` for dialing, returning `(addr, dns_elapsed_ns)`.
     /// On cache hits or IP literals, `dns_elapsed_ns` is `0` with zero locks.
     pub async fn resolve(&self, clock: &Clock) -> Result<(SocketAddr, u64), CelerError> {
+        if let Some(addr) = self.static_addr {
+            return Ok((addr, 0));
+        }
         if self.cache_mode == DnsCacheMode::Ttl {
             let guard = self.addrs.load();
-            if !guard.is_empty() {
-                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % guard.len();
-                return Ok((guard[idx], 0));
+            let not_expired = guard
+                .valid_until
+                .is_none_or(|deadline| Instant::now() < deadline);
+            if not_expired && !guard.addrs.is_empty() {
+                if guard.addrs.len() == 1 {
+                    return Ok((guard.addrs[0], 0));
+                }
+                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % guard.addrs.len();
+                return Ok((guard.addrs[idx], 0));
             }
         }
 
         let t0 = clock.raw();
         let fresh = self.resolve_fresh().await?;
         let elapsed_ns = clock.delta_as_nanos(t0, clock.raw());
-        let chosen = fresh[self.rr_cursor.fetch_add(1, Ordering::Relaxed) % fresh.len()];
+        let chosen = fresh.addrs[self.rr_cursor.fetch_add(1, Ordering::Relaxed) % fresh.addrs.len()];
         if self.cache_mode == DnsCacheMode::Ttl {
             self.addrs.store(Arc::new(fresh));
         }
         Ok((chosen, elapsed_ns))
     }
 
-    async fn resolve_fresh(&self) -> Result<Vec<SocketAddr>, CelerError> {
+    async fn resolve_fresh(&self) -> Result<CachedEntry, CelerError> {
         if let Ok(ip) = self.host.parse::<IpAddr>() {
             self.guardrails.validate_resolved_ip(ip)?;
-            return Ok(vec![SocketAddr::new(ip, self.port)]);
+            return Ok(CachedEntry {
+                addrs: vec![SocketAddr::new(ip, self.port)],
+                valid_until: None,
+            });
         }
 
-        let lookup = self.resolver.lookup_ip(&self.host).await.map_err(|e| {
+        let resolver = self
+            .resolver
+            .as_ref()
+            .ok_or_else(|| CelerError::RuntimeFailure("DNS resolver uninitialized".into()))?;
+        let lookup = resolver.lookup_ip(&self.host).await.map_err(|e| {
             CelerError::RuntimeFailure(format!("DNS lookup failed for '{}': {e}", self.host))
         })?;
+        let valid_until = Some(lookup.valid_until());
 
         let mut results = Vec::new();
         for ip in lookup.iter() {
@@ -114,21 +175,21 @@ impl DnsCache {
                 self.host
             )));
         }
-        Ok(results)
+        Ok(CachedEntry {
+            addrs: results,
+            valid_until,
+        })
     }
 }
 
 fn build_resolver(dns_config: &DnsConfig) -> Result<TokioAsyncResolver, CelerError> {
     if let Some(server) = &dns_config.dns_server {
-        let addr: SocketAddr = if server.contains(':') {
+        let addr: SocketAddr = if let Ok(ip) = server.parse::<IpAddr>() {
+            SocketAddr::new(ip, 53)
+        } else {
             server.parse().map_err(|e| {
                 CelerError::InvalidConfig(format!("invalid --dns-server '{server}': {e}"))
             })?
-        } else {
-            let ip: IpAddr = server.parse().map_err(|e| {
-                CelerError::InvalidConfig(format!("invalid --dns-server '{server}': {e}"))
-            })?;
-            SocketAddr::new(ip, 53)
         };
         let mut cfg = ResolverConfig::new();
         cfg.add_name_server(NameServerConfig::new(addr, Protocol::Udp));

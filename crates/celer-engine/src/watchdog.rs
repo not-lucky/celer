@@ -20,7 +20,7 @@ pub struct WatchdogReport {
     pub saturation_reasons: Vec<String>,
 }
 
-/// Background generator self-saturation watchdog (spec 02-load-models-and-pacing.md Section 4).
+/// Background generator self-saturation watchdog (see ADR 0003).
 ///
 /// Monitors:
 /// 1. Scheduler lag (10ms timer drift p99 > 5ms)
@@ -54,13 +54,15 @@ async fn run_watchdog(
     cancel: CancellationToken,
 ) -> WatchdogReport {
     let clock = Clock::new();
-    let mut cpu_samples = Vec::new();
-    let mut lag_samples_ms = Vec::new();
+    const MAX_CPU_SAMPLES: usize = 1024;
+    const MAX_LAG_SAMPLES: usize = 4096;
+    let mut cpu_samples = Vec::with_capacity(64);
+    let mut cpu_idx = 0usize;
+    let mut lag_samples_ms = Vec::with_capacity(256);
+    let mut lag_idx = 0usize;
     let mut high_cpu_streak = 0usize;
     let mut cpu_saturated = false;
-    let mut peak_rss_bytes = 0u64;
-
-    let mut prev_cpu_us = sample_process_cpu_us();
+    let (mut prev_cpu_us, mut peak_rss_bytes) = sample_rusage();
     let mut prev_wall_raw = clock.raw();
 
     // Sample scheduler lag every 10ms, aggregate CPU every 25 ticks (~250ms).
@@ -76,20 +78,31 @@ async fn run_watchdog(
         }
         let elapsed_ns = clock.delta_as_nanos(before, clock.raw());
         let drift_ns = elapsed_ns.saturating_sub(interval_ns);
-        lag_samples_ms.push(drift_ns as f64 / 1_000_000.0);
+        let drift_ms = drift_ns as f64 / 1_000_000.0;
+        if lag_samples_ms.len() < MAX_LAG_SAMPLES {
+            lag_samples_ms.push(drift_ms);
+        } else {
+            lag_samples_ms[lag_idx] = drift_ms;
+            lag_idx = (lag_idx + 1) % MAX_LAG_SAMPLES;
+        }
 
         tick_count += 1;
         if tick_count % 25 == 0 {
             let now_raw = clock.raw();
             let wall_us = (clock.delta_as_nanos(prev_wall_raw, now_raw) / 1_000).max(1);
-            let now_cpu_us = sample_process_cpu_us();
+            let (now_cpu_us, rss_bytes) = sample_rusage();
             let delta_cpu_us = now_cpu_us.saturating_sub(prev_cpu_us);
             prev_cpu_us = now_cpu_us;
             prev_wall_raw = now_raw;
 
             let cpu_pct =
                 (delta_cpu_us as f64 / (wall_us as f64 * allocated_threads as f64)) * 100.0;
-            cpu_samples.push(cpu_pct);
+            if cpu_samples.len() < MAX_CPU_SAMPLES {
+                cpu_samples.push(cpu_pct);
+            } else {
+                cpu_samples[cpu_idx] = cpu_pct;
+                cpu_idx = (cpu_idx + 1) % MAX_CPU_SAMPLES;
+            }
             if cpu_pct > 85.0 {
                 high_cpu_streak += 1;
                 if high_cpu_streak >= 3 {
@@ -98,11 +111,11 @@ async fn run_watchdog(
             } else {
                 high_cpu_streak = 0;
             }
-            peak_rss_bytes = peak_rss_bytes.max(sample_peak_rss_bytes());
+            peak_rss_bytes = peak_rss_bytes.max(rss_bytes);
         }
     }
 
-    peak_rss_bytes = peak_rss_bytes.max(sample_peak_rss_bytes());
+    peak_rss_bytes = peak_rss_bytes.max(sample_rusage().1);
 
     let cpu_mean_pct = if cpu_samples.is_empty() {
         0.0
@@ -161,13 +174,15 @@ async fn run_watchdog(
     }
 }
 
+/// Samples `(total_cpu_us, peak_rss_bytes)` in a single `getrusage(RUSAGE_SELF)` syscall.
 #[cfg(unix)]
-fn sample_process_cpu_us() -> u64 {
+fn sample_rusage() -> (u64, u64) {
+    // SAFETY: `libc::rusage` is a plain C POD struct for which all-zero bytes are valid.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage` writes into our valid stack-allocated `rusage` struct.
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     if rc != 0 {
-        return 0;
+        return (0, 0);
     }
     let user_us = (usage.ru_utime.tv_sec as u64)
         .saturating_mul(1_000_000)
@@ -175,33 +190,14 @@ fn sample_process_cpu_us() -> u64 {
     let sys_us = (usage.ru_stime.tv_sec as u64)
         .saturating_mul(1_000_000)
         .saturating_add(usage.ru_stime.tv_usec as u64);
-    user_us.saturating_add(sys_us)
-}
-
-#[cfg(not(unix))]
-fn sample_process_cpu_us() -> u64 {
-    0
-}
-
-#[cfg(unix)]
-fn sample_peak_rss_bytes() -> u64 {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `getrusage` writes into our valid stack-allocated `rusage` struct.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc != 0 {
-        return 0;
-    }
     #[cfg(target_os = "macos")]
-    {
-        usage.ru_maxrss as u64 // macOS reports bytes
-    }
+    let rss = usage.ru_maxrss as u64; // macOS reports bytes
     #[cfg(not(target_os = "macos"))]
-    {
-        (usage.ru_maxrss as u64).saturating_mul(1024) // Linux reports KiB
-    }
+    let rss = (usage.ru_maxrss as u64).saturating_mul(1024); // Linux reports KiB
+    (user_us.saturating_add(sys_us), rss)
 }
 
 #[cfg(not(unix))]
-fn sample_peak_rss_bytes() -> u64 {
-    0
+fn sample_rusage() -> (u64, u64) {
+    (0, 0)
 }

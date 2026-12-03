@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Phase:** Phase 1
-- **Spec Reference:** `01-architecture.md`, `10-roadmap-and-testing.md`
 
 ## Context
 
@@ -17,11 +16,10 @@ Celer is designed to scale across four implementation phases (core engine, TUI/r
 2. **Strict `unsafe` Isolation:**
    - `celer-core`, `celer-metrics`, and `celer-server` enforce `#![forbid(unsafe_code)]`.
    - Any `unsafe` is strictly isolated and documented in `celer-engine` (`TCP_QUICKACK` `setsockopt` on Linux, `getrusage` in the saturation watchdog) and `celer-cli` (`getrlimit` in `celer doctor`).
-3. **Rust 2024 Edition (MSRV ≥ 1.85) + Dual `blaze` / `cargo` Toolchain:**
-   - Root `Cargo.toml` sets `resolver = "3"`, `edition = "2024"`, and pins `[workspace.metadata.blaze]` for sub-second function-grain incremental local builds while keeping `cargo fmt` / `cargo clippy -D warnings` / `cargo test --workspace` as the authoritative CI merge gate.
+3. **Rust 2024 Edition (MSRV ≥ 1.85) + Cargo Workspace Lints:**
+   - Root `Cargo.toml` sets `resolver = "3"`, `edition = "2024"`, and centralized `[workspace.lints]` inherited by every crate, with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` as the authoritative quality gate.
    - `mimalloc` is enabled by default in `celer-cli` (via feature `mimalloc`) to eliminate allocator lock contention across worker threads during startup and handshakes, while remaining toggleable so `celer-engine` can run its custom `CountingAllocator` zero-allocation hot-path gate cleanly.
 
 ## Consequences
 
 - Downstream phases (`celer-tui`, `celer-report`, `celer-scenarios`, `celer-cluster`, `celer-mcp`) can be added as workspace members without breaking `celer-core` types or `schema_version: 1` JSON contracts.
-- Avoiding `RUSTC_WORKSPACE_WRAPPER` in `.cargo/config.toml` keeps `blaze` and `cargo` fully compatible.

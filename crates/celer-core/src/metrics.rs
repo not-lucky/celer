@@ -2,6 +2,7 @@ use crate::config::{EngineMode, LoadModel, WorkerModel};
 use crate::error::TransportErrorKind;
 use crate::guardrails::Verdict;
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Per-request nanosecond phase timings captured via `quanta::Clock` and `TimedIo`.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
 pub struct PhaseTimings {
     pub dns_ns: u64,
     pub tcp_connect_ns: u64,
@@ -21,7 +22,7 @@ pub struct PhaseTimings {
 }
 
 /// Individual request execution record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RequestSample {
     pub request_id: u64,
     pub step_name: Option<String>,
@@ -37,8 +38,23 @@ pub struct RequestSample {
     pub failed_assertions: Vec<String>,
 }
 
+/// Sanitized slow or failed request record stored in reports for TUI inspection & `curl` export.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SampledRequestRecord {
+    pub request_id: u64,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub status_code: Option<u16>,
+    pub latency_ms: f64,
+    pub error: Option<TransportErrorKind>,
+    pub phases: PhaseTimings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_preview: Option<String>,
+}
+
 /// Live snapshot streamed off the hot path via SPSC rings for TUI/Web UI/exporters.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LiveSnapshot {
     pub elapsed_secs: f64,
     pub total_requests: u64,
@@ -49,24 +65,52 @@ pub struct LiveSnapshot {
     pub p99_ms: f64,
     pub active_connections: usize,
     pub generator_saturated: bool,
+    #[serde(default)]
+    pub co_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub co_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub co_p99_ms: Option<f64>,
+    #[serde(default)]
+    pub status_2xx: u64,
+    #[serde(default)]
+    pub status_3xx: u64,
+    #[serde(default)]
+    pub status_4xx: u64,
+    #[serde(default)]
+    pub status_5xx: u64,
+    #[serde(default)]
+    pub phase_dns_ms: f64,
+    #[serde(default)]
+    pub phase_tcp_ms: f64,
+    #[serde(default)]
+    pub phase_tls_ms: f64,
+    #[serde(default)]
+    pub phase_write_ms: f64,
+    #[serde(default)]
+    pub phase_ttfb_ms: f64,
+    #[serde(default)]
+    pub phase_body_ms: f64,
+    #[serde(default)]
+    pub latency_buckets: Vec<LatencyBucket>,
 }
 
 /// Timestamped user or automated annotation dropped onto the run timeline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunBookmark {
     pub elapsed_secs: f64,
     pub label: String,
     pub timestamp: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LatencyBucket {
     pub lower_ms: f64,
     pub upper_ms: f64,
     pub count: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LatencySummary {
     pub count: u64,
     pub min_ms: f64,
@@ -84,7 +128,7 @@ pub struct LatencySummary {
     pub buckets: Vec<LatencyBucket>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LatencyReport {
     pub raw: LatencySummary,
     pub co_corrected: Option<LatencySummary>,
@@ -93,7 +137,7 @@ pub struct LatencyReport {
     pub co_histogram_v2_b64: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct PhaseStat {
     pub mean_ms: f64,
     pub p50_ms: f64,
@@ -101,7 +145,7 @@ pub struct PhaseStat {
     pub p99_ms: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct PhaseSummary {
     pub dns: PhaseStat,
     pub tcp_connect: PhaseStat,
@@ -114,7 +158,7 @@ pub struct PhaseSummary {
     pub connection_reuse_ratio: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ThroughputSummary {
     pub duration_secs: f64,
     pub total_attempted: u64,
@@ -131,7 +175,7 @@ pub struct ThroughputSummary {
     pub rx_mb_per_sec: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ClientTelemetry {
     pub cpu_mean_pct: f64,
     pub cpu_peak_pct: f64,
@@ -143,7 +187,7 @@ pub struct ClientTelemetry {
     pub delayed_pacing_ticks: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunMetadata {
     pub celer_version: String,
     pub started_at: DateTime<Utc>,
@@ -158,7 +202,7 @@ pub struct RunMetadata {
     pub interrupted: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunReport {
     pub schema_version: u32,
     pub metadata: RunMetadata,
@@ -172,4 +216,6 @@ pub struct RunReport {
     pub bookmarks: Vec<RunBookmark>,
     pub client_telemetry: ClientTelemetry,
     pub verdict: Verdict,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sampled_requests: Vec<SampledRequestRecord>,
 }

@@ -1,4 +1,4 @@
-use crate::worker::{ALL_ERROR_KINDS, WorkerMetrics, new_latency_histogram};
+use crate::worker::{ALL_ERROR_KINDS, WorkerMetrics, new_latency_histogram, new_phase_histogram};
 use base64::Engine;
 use celer_core::{
     ClientTelemetry, EXIT_GATE_FAILED, EXIT_INTERRUPTED, EXIT_OK, EXIT_RUNTIME_ERROR,
@@ -26,20 +26,17 @@ impl MetricsAggregator {
         fail_on_saturation: bool,
         saturation_reasons: Vec<String>,
     ) -> RunReport {
-        let mut raw_hist = new_latency_histogram();
+        let single_worker = workers.len() == 1;
+        let mut merged_raw = (!single_worker).then(new_latency_histogram);
         let any_co = workers.iter().any(|w| w.latency_co.is_some());
-        let mut co_hist = if any_co {
-            Some(new_latency_histogram())
-        } else {
-            None
-        };
+        let mut merged_co = (!single_worker && any_co).then(new_latency_histogram);
 
-        let mut phase_dns = new_latency_histogram();
-        let mut phase_tcp = new_latency_histogram();
-        let mut phase_tls = new_latency_histogram();
-        let mut phase_write = new_latency_histogram();
-        let mut phase_ttfb = new_latency_histogram();
-        let mut phase_body = new_latency_histogram();
+        let mut merged_phase_dns = (!single_worker).then(new_phase_histogram);
+        let mut merged_phase_tcp = (!single_worker).then(new_phase_histogram);
+        let mut merged_phase_tls = (!single_worker).then(new_phase_histogram);
+        let mut merged_phase_write = (!single_worker).then(new_phase_histogram);
+        let mut merged_phase_ttfb = (!single_worker).then(new_phase_histogram);
+        let mut merged_phase_body = (!single_worker).then(new_phase_histogram);
 
         let mut total_attempted = 0u64;
         let mut total_completed = 0u64;
@@ -82,16 +79,48 @@ impl MetricsAggregator {
             telemetry.fd_exhaustion_events += w.fd_exhaustion_events;
             telemetry.port_exhaustion_events += w.port_exhaustion_events;
 
-            let _ = raw_hist.add(&w.latency_raw);
-            if let (Some(dst), Some(src)) = (&mut co_hist, &w.latency_co) {
-                let _ = dst.add(src);
+            if !single_worker {
+                if !w.latency_raw.is_empty()
+                    && let Some(dst) = merged_raw.as_mut()
+                {
+                    let _ = dst.add(&w.latency_raw);
+                }
+                if let (Some(dst), Some(src)) = (&mut merged_co, &w.latency_co)
+                    && !src.is_empty()
+                {
+                    let _ = dst.add(src);
+                }
+                if !w.phase_dns.is_empty()
+                    && let Some(dst) = merged_phase_dns.as_mut()
+                {
+                    let _ = dst.add(&w.phase_dns);
+                }
+                if !w.phase_tcp.is_empty()
+                    && let Some(dst) = merged_phase_tcp.as_mut()
+                {
+                    let _ = dst.add(&w.phase_tcp);
+                }
+                if !w.phase_tls.is_empty()
+                    && let Some(dst) = merged_phase_tls.as_mut()
+                {
+                    let _ = dst.add(&w.phase_tls);
+                }
+                if !w.phase_write.is_empty()
+                    && let Some(dst) = merged_phase_write.as_mut()
+                {
+                    let _ = dst.add(&w.phase_write);
+                }
+                if !w.phase_ttfb.is_empty()
+                    && let Some(dst) = merged_phase_ttfb.as_mut()
+                {
+                    let _ = dst.add(&w.phase_ttfb);
+                }
+                if !w.phase_body.is_empty()
+                    && let Some(dst) = merged_phase_body.as_mut()
+                {
+                    let _ = dst.add(&w.phase_body);
+                }
             }
-            let _ = phase_dns.add(&w.phase_dns);
-            let _ = phase_tcp.add(&w.phase_tcp);
-            let _ = phase_tls.add(&w.phase_tls);
-            let _ = phase_write.add(&w.phase_write);
-            let _ = phase_ttfb.add(&w.phase_ttfb);
-            let _ = phase_body.add(&w.phase_body);
 
             for (code, &count) in w.status_counts.iter().enumerate() {
                 if count > 0 {
@@ -150,14 +179,48 @@ impl MetricsAggregator {
             rx_mb_per_sec,
         };
 
-        let raw_summary = summarize_histogram(&raw_hist);
-        let co_summary = co_hist.as_ref().map(summarize_histogram);
+        let (
+            raw_hist,
+            co_hist,
+            phase_dns,
+            phase_tcp,
+            phase_tls,
+            phase_write,
+            phase_ttfb,
+            phase_body,
+        ) = if single_worker {
+            let w = &workers[0];
+            (
+                &w.latency_raw,
+                w.latency_co.as_ref(),
+                &w.phase_dns,
+                &w.phase_tcp,
+                &w.phase_tls,
+                &w.phase_write,
+                &w.phase_ttfb,
+                &w.phase_body,
+            )
+        } else {
+            (
+                merged_raw.as_ref().unwrap(),
+                merged_co.as_ref(),
+                merged_phase_dns.as_ref().unwrap(),
+                merged_phase_tcp.as_ref().unwrap(),
+                merged_phase_tls.as_ref().unwrap(),
+                merged_phase_write.as_ref().unwrap(),
+                merged_phase_ttfb.as_ref().unwrap(),
+                merged_phase_body.as_ref().unwrap(),
+            )
+        };
+
+        let raw_summary = summarize_histogram(raw_hist);
+        let co_summary = co_hist.map(summarize_histogram);
 
         let latency = LatencyReport {
             raw: raw_summary,
             co_corrected: co_summary,
-            histogram_v2_b64: encode_histogram_v2_b64(&raw_hist),
-            co_histogram_v2_b64: co_hist.as_ref().and_then(encode_histogram_v2_b64),
+            histogram_v2_b64: encode_histogram_v2_b64(raw_hist),
+            co_histogram_v2_b64: co_hist.and_then(encode_histogram_v2_b64),
         };
 
         let total_conns = connections_created + connections_reused;
@@ -168,12 +231,12 @@ impl MetricsAggregator {
         };
 
         let phases = PhaseSummary {
-            dns: summarize_phase(&phase_dns),
-            tcp_connect: summarize_phase(&phase_tcp),
-            tls_handshake: summarize_phase(&phase_tls),
-            req_write: summarize_phase(&phase_write),
-            ttfb: summarize_phase(&phase_ttfb),
-            body_read: summarize_phase(&phase_body),
+            dns: summarize_phase(phase_dns),
+            tcp_connect: summarize_phase(phase_tcp),
+            tls_handshake: summarize_phase(phase_tls),
+            req_write: summarize_phase(phase_write),
+            ttfb: summarize_phase(phase_ttfb),
+            body_read: summarize_phase(phase_body),
             connections_created,
             connections_reused,
             connection_reuse_ratio: reuse_ratio,
@@ -194,6 +257,7 @@ impl MetricsAggregator {
             bookmarks,
             client_telemetry: telemetry,
             verdict: Verdict::default(),
+            sampled_requests: Vec::new(),
         };
 
         report.verdict = evaluate_verdict(
@@ -211,69 +275,151 @@ fn ns_to_ms(ns: u64) -> f64 {
     ns as f64 / 1_000_000.0
 }
 
+/// Single-pass O(recorded buckets) summarization computing min, max, mean, stddev,
+/// all 8 standard quantiles, and the 10 ASCII histogram buckets in one scan.
 pub fn summarize_histogram(h: &Histogram<u64>) -> LatencySummary {
-    if h.is_empty() {
+    let total = h.len();
+    if total == 0 {
         return LatencySummary::default();
     }
+    let min_v = h.min();
+    let max_v = h.max();
+    let max_bucket_v = max_v.max(min_v + 1);
+    let step = ((max_bucket_v - min_v) / 10).max(1);
+
+    let mut b_lowers = [0u64; 10];
+    let mut b_uppers = [0u64; 10];
+    let mut b_counts = [0u64; 10];
+    let mut prev_upper = min_v;
+    for i in 0..10usize {
+        let lower = if i == 0 { min_v } else { prev_upper };
+        let upper = if i == 9 {
+            max_bucket_v
+        } else {
+            min_v
+                .saturating_add(step.saturating_mul((i + 1) as u64))
+                .min(max_bucket_v)
+        };
+        b_lowers[i] = lower;
+        b_uppers[i] = upper;
+        prev_upper = upper.saturating_add(1).min(max_bucket_v);
+    }
+
+    let total_f = total as f64;
+    let q_targets: [u64; 8] = [
+        ((0.50 * total_f).ceil() as u64).max(1),
+        ((0.75 * total_f).ceil() as u64).max(1),
+        ((0.90 * total_f).ceil() as u64).max(1),
+        ((0.95 * total_f).ceil() as u64).max(1),
+        ((0.99 * total_f).ceil() as u64).max(1),
+        ((0.999 * total_f).ceil() as u64).max(1),
+        ((0.9999 * total_f).ceil() as u64).max(1),
+        ((0.99999 * total_f).ceil() as u64).max(1),
+    ];
+    let mut q_vals = [max_v; 8];
+    let mut q_idx = 0usize;
+
+    let mut cum = 0u64;
+    let mut sum_d = 0.0f64;
+    let mut sum_d2 = 0.0f64;
+    let mut b_idx = 0usize;
+
+    for v in h.iter_recorded() {
+        let c = v.count_at_value();
+        let val = v.value_iterated_to();
+        let d = (val.saturating_sub(min_v)) as f64;
+        let c_f = c as f64;
+        sum_d += d * c_f;
+        sum_d2 += d * d * c_f;
+
+        cum += c;
+        while q_idx < 8 && cum >= q_targets[q_idx] {
+            q_vals[q_idx] = val;
+            q_idx += 1;
+        }
+
+        while b_idx < 9 && val > b_uppers[b_idx] {
+            b_idx += 1;
+        }
+        b_counts[b_idx] += c;
+    }
+
+    let mean_d = sum_d / total_f;
+    let mean = min_v as f64 + mean_d;
+    let var = (sum_d2 / total_f - mean_d * mean_d).max(0.0);
+    let stddev = var.sqrt();
+
+    let mut buckets = Vec::with_capacity(10);
+    for i in 0..10usize {
+        buckets.push(LatencyBucket {
+            lower_ms: ns_to_ms(b_lowers[i]),
+            upper_ms: ns_to_ms(b_uppers[i]),
+            count: b_counts[i],
+        });
+    }
+
     LatencySummary {
-        count: h.len(),
-        min_ms: ns_to_ms(h.min()),
-        mean_ms: h.mean() / 1_000_000.0,
-        stddev_ms: h.stdev() / 1_000_000.0,
-        max_ms: ns_to_ms(h.max()),
-        p50_ms: ns_to_ms(h.value_at_quantile(0.50)),
-        p75_ms: ns_to_ms(h.value_at_quantile(0.75)),
-        p90_ms: ns_to_ms(h.value_at_quantile(0.90)),
-        p95_ms: ns_to_ms(h.value_at_quantile(0.95)),
-        p99_ms: ns_to_ms(h.value_at_quantile(0.99)),
-        p99_9_ms: ns_to_ms(h.value_at_quantile(0.999)),
-        p99_99_ms: ns_to_ms(h.value_at_quantile(0.9999)),
-        p99_999_ms: ns_to_ms(h.value_at_quantile(0.99999)),
-        buckets: build_ten_buckets(h),
+        count: total,
+        min_ms: ns_to_ms(min_v),
+        mean_ms: mean / 1_000_000.0,
+        stddev_ms: stddev / 1_000_000.0,
+        max_ms: ns_to_ms(max_v),
+        p50_ms: ns_to_ms(q_vals[0]),
+        p75_ms: ns_to_ms(q_vals[1]),
+        p90_ms: ns_to_ms(q_vals[2]),
+        p95_ms: ns_to_ms(q_vals[3]),
+        p99_ms: ns_to_ms(q_vals[4]),
+        p99_9_ms: ns_to_ms(q_vals[5]),
+        p99_99_ms: ns_to_ms(q_vals[6]),
+        p99_999_ms: ns_to_ms(q_vals[7]),
+        buckets,
     }
 }
 
 fn summarize_phase(h: &Histogram<u64>) -> PhaseStat {
-    if h.is_empty() {
+    let total = h.len();
+    if total == 0 {
         return PhaseStat::default();
     }
+    let total_f = total as f64;
+    let t50 = ((0.50 * total_f).ceil() as u64).max(1);
+    let t95 = ((0.95 * total_f).ceil() as u64).max(1);
+    let t99 = ((0.99 * total_f).ceil() as u64).max(1);
+    let max_v = h.max();
+    let mut p50 = max_v;
+    let mut p95 = max_v;
+    let mut p99 = max_v;
+    let mut got50 = false;
+    let mut got95 = false;
+    let mut got99 = false;
+    let mut cum = 0u64;
+    let mut sum = 0.0f64;
+
+    for v in h.iter_recorded() {
+        let c = v.count_at_value();
+        let val = v.value_iterated_to();
+        sum += (val as f64) * (c as f64);
+        cum += c;
+        if !got50 && cum >= t50 {
+            p50 = val;
+            got50 = true;
+        }
+        if !got95 && cum >= t95 {
+            p95 = val;
+            got95 = true;
+        }
+        if !got99 && cum >= t99 {
+            p99 = val;
+            got99 = true;
+        }
+    }
+
     PhaseStat {
-        mean_ms: h.mean() / 1_000_000.0,
-        p50_ms: ns_to_ms(h.value_at_quantile(0.50)),
-        p95_ms: ns_to_ms(h.value_at_quantile(0.95)),
-        p99_ms: ns_to_ms(h.value_at_quantile(0.99)),
+        mean_ms: (sum / total_f) / 1_000_000.0,
+        p50_ms: ns_to_ms(p50),
+        p95_ms: ns_to_ms(p95),
+        p99_ms: ns_to_ms(p99),
     }
-}
-
-/// Builds 10 compact latency buckets between min and max for terminal ASCII histograms.
-fn build_ten_buckets(h: &Histogram<u64>) -> Vec<LatencyBucket> {
-    if h.is_empty() {
-        return Vec::new();
-    }
-    let min_v = h.min();
-    let max_v = h.max().max(min_v + 1);
-    let num_buckets = 10u64;
-    let span = max_v - min_v;
-    let step = (span / num_buckets).max(1);
-
-    let mut buckets = Vec::with_capacity(num_buckets as usize);
-    let mut prev_upper = min_v;
-    for i in 0..num_buckets {
-        let lower = if i == 0 { min_v } else { prev_upper };
-        let upper = if i == num_buckets - 1 {
-            max_v
-        } else {
-            min_v.saturating_add(step.saturating_mul(i + 1)).min(max_v)
-        };
-        let count = h.count_between(lower, upper);
-        buckets.push(LatencyBucket {
-            lower_ms: ns_to_ms(lower),
-            upper_ms: ns_to_ms(upper),
-            count,
-        });
-        prev_upper = upper.saturating_add(1).min(max_v);
-    }
-    buckets
 }
 
 /// Encodes an `HdrHistogram` in lossless V2 binary format as base64.
@@ -368,7 +514,7 @@ pub fn evaluate_verdict(
     }
 }
 
-/// Automated Plain-English Root-Cause Verdict Engine (spec 11-ux-qol-and-diagnostics.md Section 4).
+/// Automated Plain-English Root-Cause Verdict Engine (see ADR 0004).
 fn diagnose_bottleneck(report: &RunReport, generator_saturated: bool) -> Option<String> {
     if generator_saturated {
         return Some(format!(

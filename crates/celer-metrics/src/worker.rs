@@ -11,10 +11,28 @@ pub const HIST_SIGFIGS: u8 = 3;
 /// Default bounded inspector ring buffer capacity per worker.
 pub const DEFAULT_INSPECTOR_CAPACITY: usize = 256;
 
+/// 2 significant digits (1% precision, ~10x smaller memory footprint) for diagnostic phase histograms.
+pub const PHASE_HIST_SIGFIGS: u8 = 2;
+
+/// Initial latency histogram upper bound (10 ms, auto-resizes seamlessly up to 1 hour).
+/// Starts at ~18 KiB instead of ~220 KiB for faster cold start and tighter L1/L2 cache residency.
+const HIST_INIT_MAX_NS: u64 = 10_000_000;
+/// Initial phase histogram upper bound (1 ms, auto-resizes seamlessly).
+const PHASE_HIST_INIT_MAX_NS: u64 = 1_000_000;
+
 /// Creates a standard Celer nanosecond histogram with auto-resize enabled.
 pub fn new_latency_histogram() -> Histogram<u64> {
-    let mut h = Histogram::<u64>::new_with_bounds(HIST_MIN_NS, HIST_MAX_NS, HIST_SIGFIGS)
+    let mut h = Histogram::<u64>::new_with_bounds(HIST_MIN_NS, HIST_INIT_MAX_NS, HIST_SIGFIGS)
         .expect("valid constant HdrHistogram bounds");
+    h.auto(true);
+    h
+}
+
+/// Creates a compact L2-cache-friendly nanosecond histogram for per-phase diagnostic timings.
+pub fn new_phase_histogram() -> Histogram<u64> {
+    let mut h =
+        Histogram::<u64>::new_with_bounds(HIST_MIN_NS, PHASE_HIST_INIT_MAX_NS, PHASE_HIST_SIGFIGS)
+            .expect("valid constant phase HdrHistogram bounds");
     h.auto(true);
     h
 }
@@ -96,6 +114,10 @@ pub struct WorkerMetrics {
     pub fd_exhaustion_events: u64,
     pub port_exhaustion_events: u64,
 
+    /// Pre-allocated per-second completed request counts (indexed by elapsed second).
+    /// Placed beside hot counters so steady-state recording stays on the first 2–3 cache lines.
+    pub rps_series: Vec<u64>,
+
     /// Service latency (`completed_at - sent_at`) in nanoseconds.
     pub latency_raw: Histogram<u64>,
     /// Coordinated Omission corrected latency (`completed_at - scheduled_at`) in open-loop mode.
@@ -113,9 +135,6 @@ pub struct WorkerMetrics {
     pub status_counts: [u64; 600],
     pub other_status_counts: BTreeMap<u16, u64>,
     pub error_counts: [u64; 8],
-
-    /// Pre-allocated per-second completed request counts (indexed by elapsed second).
-    pub rps_series: Vec<u64>,
 
     /// Bounded ring buffer of recent failed/slow requests.
     pub recent_failures: VecDeque<SampledRequest>,
@@ -155,17 +174,17 @@ impl WorkerMetrics {
             } else {
                 None
             },
-            phase_dns: new_latency_histogram(),
-            phase_tcp: new_latency_histogram(),
-            phase_tls: new_latency_histogram(),
-            phase_write: new_latency_histogram(),
-            phase_ttfb: new_latency_histogram(),
-            phase_body: new_latency_histogram(),
+            phase_dns: new_phase_histogram(),
+            phase_tcp: new_phase_histogram(),
+            phase_tls: new_phase_histogram(),
+            phase_write: new_phase_histogram(),
+            phase_ttfb: new_phase_histogram(),
+            phase_body: new_phase_histogram(),
             status_counts: [0; 600],
             other_status_counts: BTreeMap::new(),
             error_counts: [0; 8],
             rps_series,
-            recent_failures: VecDeque::with_capacity(DEFAULT_INSPECTOR_CAPACITY),
+            recent_failures: VecDeque::new(),
             inspector_capacity: DEFAULT_INSPECTOR_CAPACITY,
             last_snap_completed: 0,
             last_snap_errors: 0,
@@ -261,7 +280,15 @@ impl WorkerMetrics {
             }
         }
 
-        if record_phases {
+        if record_phases
+            && (phases.dns_ns
+                | phases.tcp_connect_ns
+                | phases.tls_handshake_ns
+                | phases.req_write_ns
+                | phases.ttfb_ns
+                | phases.body_read_ns)
+                != 0
+        {
             if phases.dns_ns > 0 {
                 let _ = self.phase_dns.record(phases.dns_ns);
             }
@@ -282,12 +309,17 @@ impl WorkerMetrics {
             }
         }
 
+        const MAX_RPS_SERIES_SECS: usize = 86_400;
         if elapsed_secs < self.rps_series.len() {
+            self.rps_series[elapsed_secs] += 1;
+        } else if elapsed_secs < MAX_RPS_SERIES_SECS {
+            let new_len = (elapsed_secs + 1).next_power_of_two().min(MAX_RPS_SERIES_SECS);
+            self.rps_series.resize(new_len, 0);
             self.rps_series[elapsed_secs] += 1;
         }
     }
 
-    /// Records a transport error. `CancelledOnDrain` is excluded from latency histograms per spec.
+    /// Records a transport error. `CancelledOnDrain` is excluded from latency histograms (see ADR 0004).
     #[inline]
     pub fn record_error(
         &mut self,
@@ -335,16 +367,47 @@ impl WorkerMetrics {
         self.last_snap_completed = self.completed;
         self.last_snap_errors = self.failed;
 
+        let (p50_ns, p95_ns, p99_ns) = snapshot_quantiles(&self.latency_raw);
         let snap = WorkerSnapshot {
             worker_id: self.worker_id,
             elapsed_ns,
             delta_completed,
             delta_errors,
-            p50_ns: self.latency_raw.value_at_quantile(0.50),
-            p95_ns: self.latency_raw.value_at_quantile(0.95),
-            p99_ns: self.latency_raw.value_at_quantile(0.99),
+            p50_ns,
+            p95_ns,
+            p99_ns,
             active_connections,
         };
         let _ = producer.push(snap);
     }
+}
+
+/// Extracts `(p50, p95, p99)` in a single `iter_recorded()` pass instead of 3 separate scans.
+fn snapshot_quantiles(hist: &Histogram<u64>) -> (u64, u64, u64) {
+    let total = hist.len();
+    if total == 0 {
+        return (0, 0, 0);
+    }
+    let t50 = ((0.50 * total as f64).ceil() as u64).max(1);
+    let t95 = ((0.95 * total as f64).ceil() as u64).max(1);
+    let t99 = ((0.99 * total as f64).ceil() as u64).max(1);
+    let mut p50 = 0u64;
+    let mut p95 = 0u64;
+    let mut p99 = 0u64;
+    let mut cum = 0u64;
+    for v in hist.iter_recorded() {
+        cum += v.count_at_value();
+        let val = v.value_iterated_to();
+        if p50 == 0 && cum >= t50 {
+            p50 = val;
+        }
+        if p95 == 0 && cum >= t95 {
+            p95 = val;
+        }
+        if cum >= t99 {
+            p99 = val;
+            break;
+        }
+    }
+    (p50, p95, p99)
 }

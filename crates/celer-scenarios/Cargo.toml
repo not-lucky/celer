@@ -1,0 +1,38 @@
+[package]
+name = "celer-scenarios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Scenario parsers (curl, Vegeta, Siege, YAML, Hurl, Nginx/JSON logs, OpenAPI 3.x), bytecode templates, mmap feeders, captures, and assertions for Celer"
+
+[features]
+default = ["lua"]
+lua = ["dep:mlua"]
+
+[dependencies]
+mlua = { workspace = true, optional = true }
+base64.workspace = true
+bytes.workspace = true
+celer-core.workspace = true
+chrono.workspace = true
+http.workspace = true
+humantime.workspace = true
+memmap2.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "scenarios_hotpath"
+harness = false

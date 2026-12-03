@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Phase:** Phase 1
-- **Spec Reference:** `05-metrics-and-statistics.md`, `11-ux-qol-and-diagnostics.md`
 
 ## Context
 

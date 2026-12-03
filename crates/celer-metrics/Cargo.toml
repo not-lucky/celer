@@ -4,14 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Cache-line-padded HdrHistogram recording, CO correction, SPSC snapshots, and verdict diagnosis for Celer"
+description = "Cache-line-padded HdrHistogram recording, CO correction, SPSC snapshots, statistical comparison, and verdict diagnosis for Celer"
 
 [dependencies]
 base64.workspace = true
 celer-core.workspace = true
 hdrhistogram.workspace = true
+rand.workspace = true
 rtrb.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "metrics_hotpath"
+harness = false

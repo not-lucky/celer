@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Phase:** Phase 1
-- **Spec Reference:** `01-architecture.md`, `03-transport-engine.md`
 
 ## Context
 

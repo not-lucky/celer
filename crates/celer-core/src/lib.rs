@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod guardrails;
 pub mod metrics;
+pub mod paths;
 pub mod scenario;
 pub mod traits;
 
@@ -23,8 +24,9 @@ pub use guardrails::{
 pub use metrics::{
     ClientTelemetry, LatencyBucket, LatencyReport, LatencySummary, LiveSnapshot, PhaseStat,
     PhaseSummary, PhaseTimings, REPORT_SCHEMA_VERSION, RequestSample, RunBookmark, RunMetadata,
-    RunReport, ThroughputSummary,
+    RunReport, SampledRequestRecord, ThroughputSummary,
 };
+pub use paths::{CELER_HOME_ENV, CelerPaths};
 pub use scenario::{
     AssertionRule, CaptureRule, CompiledRequest, DataFeeder, GeneratorKind, ReplayPlan,
     ScenarioPlan, ScenarioSource, ScenarioStep, TemplateSegment, WeightedScenario,

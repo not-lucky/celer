@@ -1,12 +1,26 @@
 use celer_core::{
-    CelerError, EngineMode, LatencySummary, RunConfig, RunReport, ScenarioPlan,
+    CelerError, EngineMode, LatencySummary, Reporter, RunConfig, RunReport, ScenarioPlan,
     redact_header_value, redact_url,
 };
 use serde::Serialize;
 use std::io::Write;
 
-/// Prints the Phase 1 terminal text summary (verdict, percentiles, 10-bucket ASCII histogram,
-/// phase timings, status/error breakdown, thresholds, and saturation warnings).
+/// Terminal text summary reporter implementing `celer_core::Reporter`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TextReporter;
+
+impl Reporter for TextReporter {
+    fn format_name(&self) -> &'static str {
+        "text"
+    }
+
+    fn write_report(&self, report: &RunReport, out: &mut dyn Write) -> Result<(), CelerError> {
+        write_text_report(report, out)
+    }
+}
+
+/// Prints the terminal text summary (verdict, percentiles, 10-bucket ASCII histogram,
+/// phase timings, status/error breakdown, thresholds, bookmarks, and saturation warnings).
 pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), CelerError> {
     let header_tag = if report.metadata.interrupted {
         " [INTERRUPTED — partial run]"
@@ -27,7 +41,6 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
     )?;
     writeln!(out)?;
 
-    // Plain-English verdict
     writeln!(out, "Verdict: {}", report.verdict.summary)?;
     if report.verdict.generator_saturated {
         writeln!(
@@ -40,7 +53,6 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
     }
     writeln!(out)?;
 
-    // Throughput summary
     writeln!(out, "Summary:")?;
     writeln!(
         out,
@@ -70,7 +82,6 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
     )?;
     writeln!(out)?;
 
-    // Latency percentiles
     let (label, primary) = match &report.latency.co_corrected {
         Some(co) => ("Latency (CO-corrected)", co),
         None => ("Latency (raw service)", &report.latency.raw),
@@ -90,7 +101,6 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
         writeln!(out)?;
     }
 
-    // 10-Bucket ASCII histogram
     if !primary.buckets.is_empty() {
         writeln!(out, "Latency Histogram:")?;
         let max_count = primary
@@ -113,7 +123,6 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
         writeln!(out)?;
     }
 
-    // Phase timings
     writeln!(
         out,
         "Phase Breakdown (conn reuse: {:.1}%, {} reused / {} created):",
@@ -161,7 +170,6 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
     )?;
     writeln!(out)?;
 
-    // Status codes
     if !report.status_codes.is_empty() {
         writeln!(out, "Status Codes:")?;
         for (code, count) in &report.status_codes {
@@ -170,7 +178,6 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
         writeln!(out)?;
     }
 
-    // Transport errors
     if !report.errors.is_empty() {
         writeln!(out, "Transport Errors:")?;
         for (kind, count) in &report.errors {
@@ -179,7 +186,14 @@ pub fn write_text_report(report: &RunReport, out: &mut dyn Write) -> Result<(), 
         writeln!(out)?;
     }
 
-    // Threshold gates
+    if !report.bookmarks.is_empty() {
+        writeln!(out, "Bookmarks:")?;
+        for bm in &report.bookmarks {
+            writeln!(out, "  [{:>6.2}s] {}", bm.elapsed_secs, bm.label)?;
+        }
+        writeln!(out)?;
+    }
+
     if !report.verdict.threshold_results.is_empty() {
         writeln!(out, "Threshold Gates:")?;
         for tr in &report.verdict.threshold_results {

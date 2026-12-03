@@ -29,6 +29,7 @@ pub struct DoctorReport {
 /// Runs `celer doctor` to audit host OS/network/ulimit/port/CPU/TSC readiness in <50ms.
 pub fn run_doctor(args: &DoctorArgs) -> Result<i32, CelerError> {
     let checks = vec![
+        check_celer_home(),
         check_open_file_descriptors(),
         check_ephemeral_port_range(),
         check_tcp_tw_reuse(),
@@ -233,19 +234,21 @@ fn check_io_uring_availability() -> DoctorCheck {
             .filter_map(|s| s.parse().ok())
             .collect();
         let kernel_ok = parts.len() == 2 && (parts[0] > 5 || (parts[0] == 5 && parts[1] >= 10));
+        let runtime_ok = celer_engine::io_uring_backend::is_io_uring_supported();
+        let ok = kernel_ok && runtime_ok;
         DoctorCheck {
             name: "Linux io_uring Readiness".into(),
-            status: if kernel_ok {
+            status: if ok {
                 CheckStatus::Pass
             } else {
                 CheckStatus::Warn
             },
-            current: format!("kernel {release}"),
-            target: "Linux >= 5.10".into(),
-            remediation: if kernel_ok {
+            current: format!("kernel {release}, probe={runtime_ok}"),
+            target: "Linux >= 5.10 with io_uring_setup permitted".into(),
+            remediation: if ok {
                 None
             } else {
-                Some("Upgrade kernel to >= 5.10 for Phase 3 --worker-model io-uring".into())
+                Some("Ensure kernel >= 5.10, --features io-uring enabled, and seccomp allows io_uring_setup".into())
             },
         }
     }
@@ -283,6 +286,17 @@ fn check_cpu_topology_and_tsc() -> DoctorCheck {
         status: CheckStatus::Pass,
         current: format!("{cores} affinity cores / {logical} logical ({tsc_note})"),
         target: "core_affinity + quanta TSC".into(),
+        remediation: None,
+    }
+}
+
+fn check_celer_home() -> DoctorCheck {
+    let paths = celer_core::CelerPaths::resolve();
+    DoctorCheck {
+        name: "celer_home".into(),
+        status: CheckStatus::Info,
+        current: paths.root().display().to_string(),
+        target: "~/.celer (or $CELER_HOME)".into(),
         remediation: None,
     }
 }

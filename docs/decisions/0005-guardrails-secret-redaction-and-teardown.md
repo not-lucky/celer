@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Phase:** Phase 1
-- **Spec Reference:** `03-transport-engine.md`, `07-cli-and-configuration.md`, `08-security-guardrails-and-mcp.md`, `11-ux-qol-and-diagnostics.md`
 
 ## Context
 

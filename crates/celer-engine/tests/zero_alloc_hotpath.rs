@@ -20,6 +20,7 @@ static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
+// SAFETY: Delegates all allocation and deallocation directly to `std::alloc::System`.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if TRACKING_ENABLED.load(Ordering::Relaxed) {
@@ -35,7 +36,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-/// Phase 1 Zero-Allocation Hot-Path Gate (spec 10-roadmap-and-testing.md Section 2.1).
+/// Zero-Allocation Hot-Path Gate (see ADR 0002).
 ///
 /// Executes steady-state keep-alive requests over `LeanConnection` against an in-process
 /// `celer-server` on `127.0.0.1:0` and asserts `0` heap allocations on the client hot path.

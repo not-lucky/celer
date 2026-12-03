@@ -12,8 +12,12 @@ bytes.workspace = true
 chrono.workspace = true
 http.workspace = true
 humantime.workspace = true
+schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 url.workspace = true
+
+[lints]
+workspace = true

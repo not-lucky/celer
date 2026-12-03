@@ -4,23 +4,34 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Thin clap CLI binary for Celer (run, ping, server, doctor)"
+description = "Thin clap CLI binary for Celer (run, attack, report, plot, compare, history, schema, ramp, replay, openapi, init, ping, server, doctor, completions)"
 
 [[bin]]
 name = "celer"
 path = "src/main.rs"
 
 [features]
-default = ["mimalloc"]
+default = ["mimalloc", "io-uring", "http3", "lua"]
 mimalloc = ["dep:mimalloc"]
+io-uring = ["celer-engine/io-uring", "celer-cluster/io-uring", "celer-mcp/io-uring"]
+http3 = ["celer-engine/http3", "celer-cluster/http3", "celer-mcp/http3", "celer-server/http3"]
+lua = ["celer-scenarios/lua", "celer-engine/lua"]
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
+celer-cluster.workspace = true
 celer-core.workspace = true
+celer-mcp.workspace = true
 celer-engine.workspace = true
 celer-metrics.workspace = true
+celer-report.workspace = true
+celer-scenarios.workspace = true
 celer-server.workspace = true
+celer-tui.workspace = true
+chrono.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 core_affinity.workspace = true
 http.workspace = true
 humantime.workspace = true
@@ -28,6 +39,13 @@ libc.workspace = true
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

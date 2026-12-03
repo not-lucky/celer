@@ -1,15 +1,18 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Deterministic semantic exit codes per spec 07-cli-and-configuration.md.
+/// Deterministic semantic exit codes (see ADR 0005).
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_RUNTIME_ERROR: i32 = 1;
 pub const EXIT_USAGE_OR_GUARDRAIL: i32 = 2;
 pub const EXIT_INTERRUPTED: i32 = 3;
 pub const EXIT_GATE_FAILED: i32 = 4;
 
-/// Mutually exclusive transport error categories per spec 03-transport-engine.md.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Mutually exclusive transport error categories.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportErrorKind {
     DnsError,

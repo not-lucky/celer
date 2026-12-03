@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Thread-per-core Lean SIMD HTTP/1.1 & Hyper HTTP/2 load generation engine with TSC pacing and CO correction"
+description = "Thread-per-core HTTP/1.1, HTTP/2, HTTP/3, io_uring, scenario runner, capacity ramp, and TSC pacing engine for Celer"
+
+[features]
+default = ["io-uring", "http3", "lua"]
+io-uring = ["dep:io-uring"]
+http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
+lua = ["celer-scenarios/lua"]
 
 [dependencies]
 arc-swap.workspace = true
@@ -12,8 +18,13 @@ async-trait.workspace = true
 bytes.workspace = true
 celer-core.workspace = true
 celer-metrics.workspace = true
+celer-scenarios.workspace = true
 chrono.workspace = true
 core_affinity.workspace = true
+flate2.workspace = true
+h2.workspace = true
+h3 = { workspace = true, optional = true }
+h3-quinn = { workspace = true, optional = true }
 hickory-resolver.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -21,10 +32,14 @@ httparse.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
+memchr.workspace = true
 quanta.workspace = true
+quinn = { workspace = true, optional = true }
 rand.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -32,5 +47,16 @@ tokio-util.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true, optional = true }
+
 [dev-dependencies]
 celer-server.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "engine_hotpath"
+harness = false

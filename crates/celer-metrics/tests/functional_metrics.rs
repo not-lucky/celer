@@ -29,7 +29,7 @@ fn sample_metadata(interrupted: bool) -> RunMetadata {
 
 #[test]
 fn worker_metrics_cache_line_alignment_and_reset() {
-    assert!(std::mem::align_of::<WorkerMetrics>() >= 64);
+    assert!(align_of::<WorkerMetrics>() >= 64);
 
     let mut w = WorkerMetrics::new(0, true, 10);
     let phases = PhaseTimings {

@@ -3,8 +3,13 @@ resolver = "3"
 members = [
     "crates/celer-core",
     "crates/celer-metrics",
+    "crates/celer-scenarios",
     "crates/celer-engine",
     "crates/celer-server",
+    "crates/celer-report",
+    "crates/celer-tui",
+    "crates/celer-cluster",
+    "crates/celer-mcp",
     "crates/celer-cli",
 ]
 
@@ -14,25 +19,35 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
-[workspace.metadata.blaze]
-# Pin to a verified stable Blaze release (0.YYYYMMDD.N) for fast local incremental builds:
-# https://github.com/indexable-inc/blaze
-version = "0.20261127.0"
-
 [workspace.dependencies]
+# Optional transport/scripting backends are opt-in per crate so that
+# `cargo build -p celer-cli --no-default-features` really drops them. Cargo only honours a
+# member-level `default-features = false` when the workspace declaration also sets it, so the
+# key must live here; each consumer re-enables what it needs through its own feature flags.
 celer-core = { path = "crates/celer-core" }
 celer-metrics = { path = "crates/celer-metrics" }
-celer-engine = { path = "crates/celer-engine" }
-celer-server = { path = "crates/celer-server" }
+celer-scenarios = { path = "crates/celer-scenarios", default-features = false }
+celer-engine = { path = "crates/celer-engine", default-features = false }
+celer-server = { path = "crates/celer-server", default-features = false }
+celer-report = { path = "crates/celer-report" }
+celer-tui = { path = "crates/celer-tui" }
+celer-cluster = { path = "crates/celer-cluster", default-features = false }
+celer-mcp = { path = "crates/celer-mcp", default-features = false }
 
 arc-swap = "1"
 async-trait = "0.1"
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
 core_affinity = "0.8"
+crossterm = "0.28"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+h2 = "0.4"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 hdrhistogram = { version = "7", default-features = false, features = ["serialization"] }
 hickory-resolver = "0.24"
 http = "1"
@@ -41,27 +56,124 @@ httparse = "1"
 humantime = "2"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "client-legacy"] }
+io-uring = "0.7"
 libc = "0.2"
+memchr = "2"
+memmap2 = "0.9"
 mimalloc = { version = "0.1", default-features = false }
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
+postcard = { version = "1", features = ["alloc"] }
 quanta = "0.12"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rand = { version = "0.8", features = ["small_rng"] }
+ratatui = "0.29"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 rtrb = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
+schemars = { version = "1", features = ["chrono04"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 socket2 = { version = "0.5", features = ["all"] }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "fast-rng"] }
 webpki-roots = "0.26"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = "symbols"
+strip = true
+
+# Keep performance-critical engine, metrics, and HTTP parsing hot-path crates at full -O3
+# while cold control-plane, CLI, TUI, MCP, cluster, and scripting crates optimize for size.
+[profile.release.package.celer-engine]
+opt-level = 3
+
+[profile.release.package.celer-metrics]
+opt-level = 3
+
+[profile.release.package.httparse]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.hdrhistogram]
+opt-level = 3
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
+[profile.release.package.h2]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.mio]
+opt-level = 3
+
+[profile.release.package.quanta]
+opt-level = 3
+
+[profile.release.package.socket2]
+opt-level = 3
+
+[profile.release.package.celer-scenarios]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.tokio-rustls]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.celer-server]
+opt-level = 3
+
+[profile.release.package.hyper-util]
+opt-level = 3
+
+[profile.release.package.http]
+opt-level = 3
+
+[profile.release.package.http-body-util]
+opt-level = 3

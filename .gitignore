@@ -3,8 +3,11 @@
 **/*.rs.bk
 *.pdb
 .DS_Store
-.blaze/
 .idea/
 .vscode/
 *.profraw
 *.profdata
+spec/
+__pycache__/
+*.py[cod]
+.pytest_cache/

@@ -1,0 +1,33 @@
+[package]
+name = "celer-cluster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Distributed coordinator/worker control plane, topology-aware partitioning, start barrier, live scaling, and lossless V2 histogram merge for Celer"
+
+[features]
+default = ["io-uring", "http3"]
+io-uring = ["celer-engine/io-uring"]
+http3 = ["celer-engine/http3"]
+
+[dependencies]
+celer-core.workspace = true
+celer-engine.workspace = true
+celer-metrics.workspace = true
+chrono.workspace = true
+core_affinity.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+celer-server.workspace = true
+http.workspace = true
+bytes.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

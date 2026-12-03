@@ -1,0 +1,35 @@
+[package]
+name = "celer-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Guardrail-bounded Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio for Celer"
+
+[features]
+default = ["io-uring", "http3"]
+io-uring = ["celer-engine/io-uring"]
+http3 = ["celer-engine/http3"]
+
+[dependencies]
+bytes.workspace = true
+celer-core.workspace = true
+celer-engine.workspace = true
+celer-metrics.workspace = true
+celer-report.workspace = true
+celer-scenarios.workspace = true
+core_affinity.workspace = true
+http.workspace = true
+humantime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+celer-server.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

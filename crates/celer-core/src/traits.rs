@@ -3,8 +3,9 @@ use crate::error::CelerError;
 use crate::metrics::{LiveSnapshot, RequestSample, RunBookmark, RunReport};
 use crate::scenario::{ScenarioPlan, ScenarioSource};
 use async_trait::async_trait;
-use std::sync::Arc;
+use chrono::Utc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Cache-line-padded live control atomics shared between TUI/Web UI and workers.
 #[repr(align(64))]
@@ -25,6 +26,7 @@ pub struct LiveControl {
     pub target_rps_x100: Arc<PaddedAtomicU64>,
     pub target_vus: Arc<PaddedAtomicUsize>,
     pub paused: Arc<PaddedAtomicBool>,
+    bookmarks: Arc<Mutex<Vec<RunBookmark>>>,
 }
 
 impl LiveControl {
@@ -35,6 +37,7 @@ impl LiveControl {
             ))),
             target_vus: Arc::new(PaddedAtomicUsize(AtomicUsize::new(initial_vus))),
             paused: Arc::new(PaddedAtomicBool(AtomicBool::new(false))),
+            bookmarks: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -62,6 +65,24 @@ impl LiveControl {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.0.store(paused, Ordering::Relaxed);
+    }
+
+    /// Records a timestamped bookmark dropped interactively during the run.
+    pub fn add_bookmark(&self, elapsed_secs: f64, label: impl Into<String>) -> RunBookmark {
+        let bm = RunBookmark {
+            elapsed_secs,
+            label: label.into(),
+            timestamp: Utc::now(),
+        };
+        if let Ok(mut guard) = self.bookmarks.lock() {
+            guard.push(bm.clone());
+        }
+        bm
+    }
+
+    /// Returns a snapshot of all bookmarks recorded so far.
+    pub fn bookmarks(&self) -> Vec<RunBookmark> {
+        self.bookmarks.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
