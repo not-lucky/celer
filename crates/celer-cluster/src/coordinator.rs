@@ -176,12 +176,6 @@ pub async fn run_coordinator_on_listener(
     let weights = compute_worker_weights(&cores, coord_cfg.partition);
     let total_workers = workers.len();
 
-    let step_bodies: Vec<Vec<Vec<u8>>> = plan
-        .scenarios
-        .iter()
-        .map(|sc| sc.steps.iter().map(|st| st.body.to_vec()).collect())
-        .collect();
-
     for (idx, w) in workers.iter_mut().enumerate() {
         let part_cfg = partition_config_for_worker(run_cfg, idx, &weights);
         send_frame(
@@ -189,7 +183,6 @@ pub async fn run_coordinator_on_listener(
             &CoordinatorMsg::StartPlan {
                 config: Box::new(part_cfg),
                 plan: Box::new(plan.clone()),
-                step_bodies: step_bodies.clone(),
                 worker_index: idx,
                 total_workers,
             },
@@ -197,20 +190,9 @@ pub async fn run_coordinator_on_listener(
         .await?;
     }
 
-    // Wait for all workers to reply `WorkerReady` (bounded by explicit 15s timeout).
+    // Wait for all workers to reply `WorkerReady`
     for w in &mut workers {
-        let ready_frame = tokio::time::timeout(
-            Duration::from_secs(15),
-            recv_frame::<_, WorkerMsg>(&mut w.stream),
-        )
-        .await
-        .map_err(|_| {
-            CelerError::RuntimeFailure(format!(
-                "timed out waiting for worker '{}' Ready response",
-                w.worker_id
-            ))
-        })??;
-        match ready_frame {
+        match recv_frame::<_, WorkerMsg>(&mut w.stream).await? {
             Some(WorkerMsg::Ready { .. }) => {}
             Some(WorkerMsg::Rejected { worker_id, reason }) => {
                 return Err(CelerError::GuardrailViolation(format!(
@@ -293,13 +275,13 @@ pub async fn run_coordinator_on_listener(
 
     let mut final_reports: Vec<(String, RunReport)> = Vec::with_capacity(total_workers);
     let mut latest_snaps: Vec<Option<LiveSnapshot>> = vec![None; total_workers];
-    let mut lost_workers = 0usize;
+    let mut partial_failure = false;
     let mut last_rps = control.target_rps();
     let mut last_vus = control.target_vus();
     let mut ctrl_tick = tokio::time::interval(Duration::from_millis(250));
     ctrl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while final_reports.len() + lost_workers < total_workers {
+    while final_reports.len() + usize::from(partial_failure) < total_workers {
         tokio::select! {
             _ = cancel.cancelled() => {
                 for tx in &abort_txs {
@@ -345,8 +327,6 @@ pub async fn run_coordinator_on_listener(
                                         reason: format!("worker '{wid}' lost: {reason}"),
                                     });
                                 }
-                                // Brief yield so writer tasks can flush Abort frames before teardown.
-                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 for t in io_tasks {
                                     t.abort();
                                 }
@@ -355,7 +335,7 @@ pub async fn run_coordinator_on_listener(
                                 )));
                             }
                             OnWorkerLoss::Continue => {
-                                lost_workers += 1;
+                                partial_failure = true;
                             }
                         }
                     }
@@ -368,7 +348,7 @@ pub async fn run_coordinator_on_listener(
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
     }
 
-    merge_worker_reports(&final_reports, run_cfg, lost_workers > 0)
+    merge_worker_reports(&final_reports, run_cfg, partial_failure)
 }
 
 enum WorkerEvent {

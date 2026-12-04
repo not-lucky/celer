@@ -96,14 +96,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimedIo<S> {
                         .fetch_add(n as u64, Ordering::Relaxed);
                     if self.enabled {
                         let now = self.clock.raw();
-                        if self.tracker.first_read_raw.load(Ordering::Relaxed) == 0 {
-                            let _ = self.tracker.first_read_raw.compare_exchange(
-                                0,
-                                now,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
-                        }
+                        let _ = self.tracker.first_read_raw.compare_exchange(
+                            0,
+                            now,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
                         self.tracker.last_read_raw.store(now, Ordering::Relaxed);
                     }
                 }
@@ -129,14 +127,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedIo<S> {
                         .fetch_add(n as u64, Ordering::Relaxed);
                     if self.enabled {
                         let now = self.clock.raw();
-                        if self.tracker.first_write_raw.load(Ordering::Relaxed) == 0 {
-                            let _ = self.tracker.first_write_raw.compare_exchange(
-                                0,
-                                now,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
-                        }
+                        let _ = self.tracker.first_write_raw.compare_exchange(
+                            0,
+                            now,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
                         self.tracker.last_write_raw.store(now, Ordering::Relaxed);
                     }
                 }

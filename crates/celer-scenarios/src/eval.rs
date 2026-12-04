@@ -23,7 +23,7 @@ pub enum CaptureKind {
     JsonPath(Vec<JsonPathToken>),
     Regex(Regex),
     Header(String),
-    XPath(CompiledXPath),
+    XPath(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +67,7 @@ impl CompiledCapture {
         } else if let Some(hdr) = expr.strip_prefix("header:") {
             CaptureKind::Header(hdr.trim().to_string())
         } else if let Some(xp) = expr.strip_prefix("xpath:") {
-            CaptureKind::XPath(compile_simple_xpath(xp.trim())?)
+            CaptureKind::XPath(xp.trim().to_string())
         } else if expr.starts_with("$.") || expr == "$" {
             CaptureKind::JsonPath(parse_jsonpath(expr)?)
         } else {
@@ -109,9 +109,9 @@ impl CompiledCapture {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
                 .map(|(_, v)| v.clone()),
-            CaptureKind::XPath(compiled) => {
+            CaptureKind::XPath(expr) => {
                 let body_str = std::str::from_utf8(resp.body).ok()?;
-                eval_compiled_xpath(body_str, compiled)
+                eval_simple_xpath(body_str, expr)
             }
         }
     }
@@ -274,21 +274,16 @@ impl CompiledAssertion {
             AssertionKind::HeaderEq(name, expected) => resp
                 .headers
                 .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == expected),
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .is_some_and(|(_, v)| v == expected),
             AssertionKind::JsonPathEq(tokens, expected) => parsed_json
                 .and_then(|root| eval_jsonpath(root, tokens))
-                .is_some_and(|v| match v {
-                    serde_json::Value::String(s) => s == expected,
-                    serde_json::Value::Bool(b) => expected == if *b { "true" } else { "false" },
-                    serde_json::Value::Null => expected == "null",
-                    other => other.to_string().as_str() == expected.as_str(),
-                }),
+                .is_some_and(|v| json_value_to_string(v) == *expected),
             AssertionKind::JsonPathExists(tokens) => parsed_json
                 .and_then(|root| eval_jsonpath(root, tokens))
                 .is_some(),
             AssertionKind::BodyContains(needle) => {
-                let nb = needle.as_bytes();
-                nb.is_empty() || resp.body.windows(nb.len()).any(|w| w == nb)
+                std::str::from_utf8(resp.body).is_ok_and(|s| s.contains(needle.as_str()))
             }
             AssertionKind::BodyRegex(re) => {
                 std::str::from_utf8(resp.body).is_ok_and(|s| re.is_match(s))
@@ -335,9 +330,8 @@ pub fn parse_jsonpath(expr: &str) -> Result<Vec<JsonPathToken>, CelerError> {
                 }
                 let inner = rest[start..i].trim();
                 i += 1; // skip ']'
-                if inner.len() >= 2
-                    && ((inner.starts_with('"') && inner.ends_with('"'))
-                        || (inner.starts_with('\'') && inner.ends_with('\'')))
+                if (inner.starts_with('"') && inner.ends_with('"'))
+                    || (inner.starts_with('\'') && inner.ends_with('\''))
                 {
                     tokens.push(JsonPathToken::Key(inner[1..inner.len() - 1].to_string()));
                 } else {
@@ -383,55 +377,34 @@ fn json_value_to_string(v: &serde_json::Value) -> String {
     }
 }
 
-/// Pre-compiled XPath extractor supporting `//tag` text content and `//tag/@attr`.
-#[derive(Debug, Clone)]
-pub struct CompiledXPath {
-    re: Option<Regex>,
-    trim: bool,
-}
-
-fn compile_simple_xpath(expr: &str) -> Result<CompiledXPath, CelerError> {
+/// Lightweight XPath extractor supporting `//tag` text content and `//tag/@attr`.
+fn eval_simple_xpath(xml: &str, expr: &str) -> Option<String> {
     let cleaned = expr.trim().trim_start_matches('/');
     let parts: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty()).collect();
-    let Some(&last) = parts.last() else {
-        return Err(CelerError::ParseError(format!("invalid empty xpath '{expr}'")));
-    };
+    if parts.is_empty() {
+        return None;
+    }
+    let last = *parts.last()?;
     if let Some(attr) = last.strip_prefix('@') {
-        let Some(tag) = parts.len().checked_sub(2).and_then(|i| parts.get(i)) else {
-            return Err(CelerError::ParseError(format!(
-                "invalid xpath '{expr}': attribute selector requires a parent tag"
-            )));
-        };
+        let tag = parts.get(parts.len().checked_sub(2)?)?;
         let re = Regex::new(&format!(
             r#"<{tag}\b[^>]*\b{attr}\s*=\s*["']([^"']*)["']"#,
             tag = regex::escape(tag),
             attr = regex::escape(attr)
         ))
-        .map_err(|e| CelerError::ParseError(format!("invalid xpath '{expr}': {e}")))?;
-        Ok(CompiledXPath {
-            re: Some(re),
-            trim: false,
-        })
+        .ok()?;
+        re.captures(xml)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
     } else {
         let re = Regex::new(&format!(
             r#"<{tag}\b[^>]*>([^<]*)</{tag}>"#,
             tag = regex::escape(last)
         ))
-        .map_err(|e| CelerError::ParseError(format!("invalid xpath '{expr}': {e}")))?;
-        Ok(CompiledXPath {
-            re: Some(re),
-            trim: true,
-        })
-    }
-}
-
-fn eval_compiled_xpath(xml: &str, compiled: &CompiledXPath) -> Option<String> {
-    let re = compiled.re.as_ref()?;
-    let m = re.captures(xml).and_then(|c| c.get(1))?;
-    if compiled.trim {
-        Some(m.as_str().trim().to_string())
-    } else {
-        Some(m.as_str().to_string())
+        .ok()?;
+        re.captures(xml)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
     }
 }
 

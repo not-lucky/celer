@@ -310,57 +310,24 @@ pub fn parse_stages(spec: &str) -> Result<Vec<LoadStage>, CelerError> {
     Ok(stages)
 }
 
-/// Parses `--connect-to "HOST:PORT:TARGET_HOST:TARGET_PORT"` (supports bracketed IPv6 literals).
+/// Parses `--connect-to "HOST:PORT:TARGET_HOST:TARGET_PORT"`.
 pub fn parse_connect_to(spec: &str) -> Result<ConnectToOverride, CelerError> {
-    fn parse_host_port<'a>(
-        input: &'a str,
-        full_spec: &str,
-    ) -> Result<(&'a str, u16, &'a str), CelerError> {
-        let (host, after_host) = if let Some(rest) = input.strip_prefix('[') {
-            let close = rest.find(']').ok_or_else(|| {
-                CelerError::ParseError(format!("unclosed '[' in --connect-to '{full_spec}'"))
-            })?;
-            let h = &rest[..close];
-            let rem = rest[close + 1..].strip_prefix(':').ok_or_else(|| {
-                CelerError::ParseError(format!(
-                    "invalid --connect-to '{full_spec}'; expected 'HOST:PORT:TARGET_HOST:TARGET_PORT'"
-                ))
-            })?;
-            (h, rem)
-        } else {
-            let (h, rem) = input.split_once(':').ok_or_else(|| {
-                CelerError::ParseError(format!(
-                    "invalid --connect-to '{full_spec}'; expected 'HOST:PORT:TARGET_HOST:TARGET_PORT'"
-                ))
-            })?;
-            (h, rem)
-        };
-        let (port_str, tail) = match after_host.split_once(':') {
-            Some((p, t)) => (p, t),
-            None => (after_host, ""),
-        };
-        let port: u16 = port_str.parse().map_err(|e| {
-            CelerError::ParseError(format!("invalid port '{port_str}' in --connect-to '{full_spec}': {e}"))
-        })?;
-        Ok((host, port, tail))
-    }
-
-    let (source_host, source_port, rest) = parse_host_port(spec, spec)?;
-    if rest.is_empty() {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 4 {
         return Err(CelerError::ParseError(format!(
             "invalid --connect-to '{spec}'; expected 'HOST:PORT:TARGET_HOST:TARGET_PORT'"
         )));
     }
-    let (target_host, target_port, trailing) = parse_host_port(rest, spec)?;
-    if !trailing.is_empty() {
-        return Err(CelerError::ParseError(format!(
-            "invalid --connect-to '{spec}'; expected 'HOST:PORT:TARGET_HOST:TARGET_PORT'"
-        )));
-    }
+    let source_port: u16 = parts[1]
+        .parse()
+        .map_err(|e| CelerError::ParseError(format!("invalid source port '{}': {e}", parts[1])))?;
+    let target_port: u16 = parts[3]
+        .parse()
+        .map_err(|e| CelerError::ParseError(format!("invalid target port '{}': {e}", parts[3])))?;
     Ok(ConnectToOverride {
-        source_host: source_host.to_string(),
+        source_host: parts[0].to_string(),
         source_port,
-        target_host: target_host.to_string(),
+        target_host: parts[2].to_string(),
         target_port,
     })
 }

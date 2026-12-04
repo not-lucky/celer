@@ -108,95 +108,6 @@ pub fn compile_template(input: &str, vars: &mut VarTable) -> Vec<TemplateSegment
     segments
 }
 
-#[inline]
-fn push_u64_ascii(mut n: u64, out: &mut BytesMut) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.put_slice(&buf[i..]);
-}
-
-/// Reusable per-VU variable slot preserving heap `String` capacity across iterations.
-#[derive(Debug, Clone, Default)]
-pub struct SlotValue {
-    pub val: String,
-    pub set: bool,
-}
-
-impl SlotValue {
-    #[inline]
-    pub fn assign(&mut self, s: &str) {
-        self.val.clear();
-        self.val.push_str(s);
-        self.set = true;
-    }
-
-    #[inline]
-    pub fn unset(&mut self) {
-        self.set = false;
-    }
-
-    #[inline]
-    pub fn as_str(&self) -> Option<&str> {
-        if self.set { Some(self.val.as_str()) } else { None }
-    }
-}
-
-/// Renders pre-compiled bytecode segments directly into a reusable `BytesMut` scratch buffer
-/// from capacity-reusing `SlotValue` slots (zero `HashMap` lookups, zero per-iteration slot frees).
-pub fn render_template_slots<R: Rng>(
-    segments: &[TemplateSegment],
-    slots: &[SlotValue],
-    rng: &mut R,
-    out: &mut BytesMut,
-) {
-    out.clear();
-    for seg in segments {
-        match seg {
-            TemplateSegment::Literal(lit) => out.put_slice(lit),
-            TemplateSegment::Var(slot_id) => {
-                if let Some(s) = slots.get(*slot_id).and_then(SlotValue::as_str) {
-                    out.put_slice(s.as_bytes());
-                }
-            }
-            TemplateSegment::Generator(kind) => render_generator(*kind, rng, out),
-        }
-    }
-}
-
-#[inline]
-fn render_generator<R: Rng>(kind: GeneratorKind, rng: &mut R, out: &mut BytesMut) {
-    match kind {
-        GeneratorKind::UuidV4 => {
-            let mut bytes = [0u8; 16];
-            rng.fill(&mut bytes);
-            bytes[6] = (bytes[6] & 0x0f) | 0x40;
-            bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            let id = uuid::Uuid::from_bytes(bytes);
-            let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
-            let s = id.hyphenated().encode_lower(&mut buf);
-            out.put_slice(s.as_bytes());
-        }
-        GeneratorKind::RandInt => {
-            let v: u64 = rng.gen_range(0..1_000_000);
-            push_u64_ascii(v, out);
-        }
-        GeneratorKind::TimestampMs => {
-            let ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
-            push_u64_ascii(ms, out);
-        }
-    }
-}
-
 /// Renders pre-compiled bytecode segments directly into a reusable `BytesMut` scratch buffer
 /// using O(1) integer slot indexing (zero `HashMap` lookups).
 pub fn render_template<R: Rng>(
@@ -216,24 +127,20 @@ pub fn render_template<R: Rng>(
             }
             TemplateSegment::Generator(kind) => match kind {
                 GeneratorKind::UuidV4 => {
-                    let mut bytes = [0u8; 16];
-                    rng.fill(&mut bytes);
-                    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-                    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-                    let id = uuid::Uuid::from_bytes(bytes);
+                    let id = uuid::Uuid::new_v4();
                     let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
                     let s = id.hyphenated().encode_lower(&mut buf);
                     out.put_slice(s.as_bytes());
                 }
                 GeneratorKind::RandInt => {
                     let v: u64 = rng.gen_range(0..1_000_000);
-                    push_u64_ascii(v, out);
+                    out.put_slice(v.to_string().as_bytes());
                 }
                 GeneratorKind::TimestampMs => {
                     let ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
-                    push_u64_ascii(ms, out);
+                        .map_or(0, |d| d.as_millis());
+                    out.put_slice(ms.to_string().as_bytes());
                 }
             },
         }
@@ -299,17 +206,15 @@ impl AliasTable {
         Self { prob, alias }
     }
 
-    /// Samples an index in `0..len` in O(1) time using a single RNG draw.
+    /// Samples an index in `0..len` in O(1) time.
     #[inline]
     pub fn sample<R: Rng>(&self, rng: &mut R) -> usize {
         let n = self.prob.len();
         if n == 1 {
             return 0;
         }
-        let u = rng.r#gen::<f64>() * (n as f64);
-        let col = (u as usize).min(n - 1);
-        let frac = u - (col as f64);
-        if frac < self.prob[col] {
+        let col = rng.gen_range(0..n);
+        if rng.gen_range(0.0..1.0) < self.prob[col] {
             col
         } else {
             self.alias[col]

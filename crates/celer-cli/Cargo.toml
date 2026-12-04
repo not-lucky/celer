@@ -14,8 +14,8 @@ path = "src/main.rs"
 default = ["mimalloc", "io-uring", "http3", "lua"]
 mimalloc = ["dep:mimalloc"]
 io-uring = ["celer-engine/io-uring", "celer-cluster/io-uring", "celer-mcp/io-uring"]
-http3 = ["celer-engine/http3", "celer-cluster/http3", "celer-mcp/http3", "celer-server/http3"]
-lua = ["celer-scenarios/lua", "celer-engine/lua"]
+http3 = ["celer-engine/http3", "celer-cluster/http3", "celer-mcp/http3"]
+lua = ["celer-scenarios/lua"]
 
 [dependencies]
 base64.workspace = true

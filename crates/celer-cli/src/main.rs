@@ -66,87 +66,50 @@ impl MetricsSink for CompositeSink {
     }
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let parsed = Cli::parse();
 
-    // Fast synchronous commands: zero Tokio runtime startup overhead.
-    let sync_result = match &parsed.command {
-        Some(Commands::Report(rep_args)) => Some(execute_report(rep_args)),
-        Some(Commands::Plot(plot_args)) => Some(execute_plot(plot_args)),
-        Some(Commands::Compare(cmp_args)) => Some(execute_compare(cmp_args)),
-        Some(Commands::History(hist_args)) => Some(execute_history(hist_args)),
-        Some(Commands::Schema) => Some(execute_schema()),
-        Some(Commands::Doctor(doc_args)) => Some(doctor::run_doctor(doc_args)),
-        Some(Commands::Init(init_args)) => Some(init::run_init(init_args)),
+    let cancel = CancellationToken::new();
+    spawn_double_ctrl_c_handler(cancel.clone());
+
+    let result = match parsed.command {
+        Some(Commands::Run(run_args)) => execute_run(&run_args, cancel).await,
+        Some(Commands::Attack(atk_args)) => execute_attack(&atk_args, cancel).await,
+        Some(Commands::Report(rep_args)) => execute_report(&rep_args),
+        Some(Commands::Plot(plot_args)) => execute_plot(&plot_args),
+        Some(Commands::Compare(cmp_args)) => execute_compare(&cmp_args),
+        Some(Commands::History(hist_args)) => execute_history(&hist_args),
+        Some(Commands::Schema) => execute_schema(),
+        Some(Commands::Ping(ping_args)) => ping::run_ping(&ping_args, cancel).await,
+        Some(Commands::Server(srv_args)) => {
+            let cfg = ServerConfig {
+                listen: srv_args.listen,
+                max_response_bytes: srv_args.max_response_bytes,
+                so_reuseport: srv_args.so_reuseport,
+                http2: srv_args.http2,
+            };
+            eprintln!(
+                "celer server listening on http://{} (http2={}, max_response_bytes={})",
+                cfg.listen, cfg.http2, cfg.max_response_bytes
+            );
+            celer_server::serve(cfg, cancel).await.map(|()| EXIT_OK)
+        }
+        Some(Commands::Doctor(doc_args)) => doctor::run_doctor(&doc_args),
+        Some(Commands::Ramp(ramp_args)) => execute_ramp(&ramp_args, cancel).await,
+        Some(Commands::Replay(rep_args)) => execute_replay(&rep_args, cancel).await,
+        Some(Commands::Openapi(oa_args)) => execute_openapi(&oa_args, cancel).await,
+        Some(Commands::Cluster(cluster_args)) => execute_cluster(&cluster_args, cancel).await,
+        Some(Commands::Mcp(mcp_args)) => execute_mcp(&mcp_args).await,
+        Some(Commands::Init(init_args)) => init::run_init(&init_args),
         Some(Commands::Completions(comp_args)) => {
             let mut cmd = Cli::command();
             let name = cmd.get_name().to_string();
             clap_complete::generate(comp_args.shell, &mut cmd, name, &mut std::io::stdout());
-            Some(Ok(EXIT_OK))
+            Ok(EXIT_OK)
         }
-        _ => None,
+        None => execute_run(&parsed.run, cancel).await,
     };
-    if let Some(result) = sync_result {
-        return match result {
-            Ok(code) => ExitCode::from(code as u8),
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::from(err.exit_code() as u8)
-            }
-        };
-    }
-
-    // Only server/cluster/mcp need a multi-threaded Tokio runtime; load runs spawn their own
-    // thread-per-core workers and benefit from a lightweight single-threaded control runtime.
-    let needs_mt = matches!(
-        parsed.command,
-        Some(Commands::Server(_) | Commands::Cluster(_) | Commands::Mcp(_))
-    );
-    let rt = if needs_mt {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-    } else {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-    }
-    .expect("failed to build Tokio runtime");
-
-    let result = rt.block_on(async move {
-        let cancel = CancellationToken::new();
-        spawn_double_ctrl_c_handler(cancel.clone());
-
-        match parsed.command {
-            Some(Commands::Run(run_args)) => execute_run(&run_args, cancel).await,
-            Some(Commands::Attack(atk_args)) => execute_attack(&atk_args, cancel).await,
-            Some(Commands::Ping(ping_args)) => ping::run_ping(&ping_args, cancel).await,
-            Some(Commands::Server(srv_args)) => {
-                let cfg = ServerConfig {
-                    listen: srv_args.listen,
-                    max_response_bytes: srv_args.max_response_bytes,
-                    so_reuseport: srv_args.so_reuseport,
-                    http2: srv_args.http2 && !srv_args.no_http2,
-                    tls_cert: srv_args.tls_cert,
-                    tls_key: srv_args.tls_key,
-                    http3: srv_args.http3,
-                };
-                let scheme = if cfg.tls_cert.is_some() { "https" } else { "http" };
-                eprintln!(
-                    "celer server listening on {scheme}://{} (http2={}, http3={}, max_response_bytes={})",
-                    cfg.listen, cfg.http2, cfg.http3, cfg.max_response_bytes
-                );
-                celer_server::serve(cfg, cancel).await.map(|()| EXIT_OK)
-            }
-            Some(Commands::Ramp(ramp_args)) => execute_ramp(&ramp_args, cancel).await,
-            Some(Commands::Replay(rep_args)) => execute_replay(&rep_args, cancel).await,
-            Some(Commands::Openapi(oa_args)) => execute_openapi(&oa_args, cancel).await,
-            Some(Commands::Cluster(cluster_args)) => execute_cluster(&cluster_args, cancel).await,
-            Some(Commands::Mcp(mcp_args)) => execute_mcp(&mcp_args).await,
-            None => execute_run(&parsed.run, cancel).await,
-            _ => unreachable!(),
-        }
-    });
 
     match result {
         Ok(code) => ExitCode::from(code as u8),
@@ -228,9 +191,7 @@ async fn execute_run(args: &RunArgs, cancel: CancellationToken) -> Result<i32, C
             method: step.method.clone(),
             target_url: redact_url(&step.url, config.redact_secrets),
             headers: step.headers.clone(),
-            protocol: if config.protocol.http3 || config.engine_mode == celer_core::EngineMode::Http3 {
-                "HTTP/3".into()
-            } else if config.protocol.http2 {
+            protocol: if config.protocol.http2 {
                 "HTTP/2".into()
             } else {
                 "HTTP/1.1".into()
@@ -324,9 +285,7 @@ async fn execute_attack(args: &AttackArgs, cancel: CancellationToken) -> Result<
         started_at: chrono::Utc::now(),
         target: redact_url(&step.url, config.redact_secrets),
         method: step.method.clone(),
-        protocol: if config.protocol.http3 || config.engine_mode == celer_core::EngineMode::Http3 {
-            "HTTP/3".into()
-        } else if config.protocol.http2 {
+        protocol: if config.protocol.http2 {
             "HTTP/2".into()
         } else {
             "HTTP/1.1".into()
@@ -398,7 +357,7 @@ fn execute_plot(args: &PlotArgs) -> Result<i32, CelerError> {
         redact_secrets: !args.show_secrets,
     };
     if let Some(path) = &args.output {
-        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut file = std::fs::File::create(path)?;
         celer_core::Reporter::write_report(&reporter, &report, &mut file)?;
     } else {
         let mut stdout = std::io::stdout().lock();
@@ -422,17 +381,8 @@ fn load_report_from_input(
     }
     // Accept either a JSON RunReport directly OR a CELER1/NDJSON sample stream.
     if !raw.starts_with(celer_report::STREAM_MAGIC)
-        && let Ok(mut report) = serde_json::from_slice::<RunReport>(&raw)
+        && let Ok(report) = serde_json::from_slice::<RunReport>(&raw)
     {
-        if !thresholds.is_empty() {
-            report.verdict = celer_metrics::evaluate_verdict(
-                &report,
-                thresholds,
-                false,
-                report.verdict.saturation_reasons.clone(),
-                report.metadata.interrupted,
-            );
-        }
         return Ok(report);
     }
     let stream = read_sample_stream(raw.as_slice())?;
@@ -564,19 +514,19 @@ fn write_sidecar_outputs(
     redact_secrets: bool,
 ) -> Result<(), CelerError> {
     if let Some(path) = out_json {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut f = std::fs::File::create(path)?;
         write_formatted_report(report, ReportFormat::Json, redact_secrets, &mut f)?;
     }
     if let Some(path) = out_html {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut f = std::fs::File::create(path)?;
         write_formatted_report(report, ReportFormat::Html, redact_secrets, &mut f)?;
     }
     if let Some(path) = out_csv {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut f = std::fs::File::create(path)?;
         write_formatted_report(report, ReportFormat::Csv, redact_secrets, &mut f)?;
     }
     if let Some(path) = out_junit {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut f = std::fs::File::create(path)?;
         write_formatted_report(report, ReportFormat::Junit, redact_secrets, &mut f)?;
     }
     Ok(())
@@ -673,7 +623,7 @@ async fn execute_replay(args: &ReplayArgs, cancel: CancellationToken) -> Result<
     cfg.duration = None;
     cfg.max_requests = Some(1); // 1 full replay pass across all logged steps
     cfg.load_model = LoadModel::ClosedLoop {
-        concurrency: args.concurrency.max(1),
+        concurrency: 1, // deterministic sequential replay pass
         think_time: None,
     };
 

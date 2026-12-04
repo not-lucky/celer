@@ -140,12 +140,6 @@ pub fn parse_yaml_workflow(
         let dur = humantime::parse_duration(st.duration.trim()).map_err(|e| {
             CelerError::ParseError(format!("invalid stage duration '{}': {e}", st.duration))
         })?;
-        if !st.target_rps.is_finite() || st.target_rps < 0.0 {
-            return Err(CelerError::ParseError(format!(
-                "stage target_rps must be finite and >= 0, got {}",
-                st.target_rps
-            )));
-        }
         let interp = match st
             .interpolation
             .as_deref()
@@ -153,13 +147,8 @@ pub fn parse_yaml_workflow(
             .to_ascii_lowercase()
             .as_str()
         {
-            "linear" => StageInterpolation::Linear,
             "step" => StageInterpolation::Step,
-            other => {
-                return Err(CelerError::ParseError(format!(
-                    "unknown stage interpolation '{other}'; expected 'linear' or 'step'"
-                )));
-            }
+            _ => StageInterpolation::Linear,
         };
         stages.push(LoadStage {
             duration: dur,
@@ -173,12 +162,6 @@ pub fn parse_yaml_workflow(
 
     if !doc.scenarios.is_empty() {
         for sc in doc.scenarios {
-            if !sc.weight.is_finite() || sc.weight < 0.0 {
-                return Err(CelerError::ParseError(format!(
-                    "scenario '{}' weight must be finite and >= 0, got {}",
-                    sc.name, sc.weight
-                )));
-            }
             let mut steps = Vec::with_capacity(sc.steps.len());
             for (idx, step) in sc.steps.into_iter().enumerate() {
                 steps.push(compile_yaml_step(
@@ -223,7 +206,6 @@ pub fn parse_yaml_workflow(
         feeders,
         scenarios,
         replay_schedule: None,
-        lua_script: None,
     };
 
     Ok(LoadedWorkflow {

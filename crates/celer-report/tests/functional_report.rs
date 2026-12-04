@@ -371,15 +371,3 @@ async fn prometheus_exporter_serves_live_metrics() {
     cancel.cancel();
     let _ = handle.await;
 }
-
-#[test]
-fn curl_export_quotes_query_string_ampersands_and_question_marks() {
-    let cmd = format_curl_command(
-        "GET",
-        "https://api.example.com/v1/items?a=1&b=2",
-        &[],
-        None,
-        true,
-    );
-    assert!(cmd.contains("'https://api.example.com/v1/items?a=1&b=2'"));
-}

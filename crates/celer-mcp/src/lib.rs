@@ -53,7 +53,6 @@ impl McpPolicy {
         Self {
             guardrails: Guardrails {
                 allow_hosts: effective_hosts,
-                deny_all: false,
                 max_rate: Some(max_rate.unwrap_or(2_000.0)),
                 max_concurrency: Some(max_concurrency.unwrap_or(100)),
                 max_requests,
@@ -104,16 +103,9 @@ impl McpServer {
 
     /// Runs the JSON-RPC 2.0 stdio loop until stdin reaches EOF.
     pub async fn serve_stdio(&self) -> Result<(), CelerError> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(16);
-        tokio::task::spawn_blocking(move || {
-            let stdin = std::io::stdin();
-            for line_res in stdin.lock().lines() {
-                if tx.blocking_send(line_res).is_err() {
-                    break;
-                }
-            }
-        });
-        while let Some(line_res) = rx.recv().await {
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+        for line_res in stdin.lock().lines() {
             let line = line_res?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -123,14 +115,12 @@ impl McpServer {
                 Ok(v) => v,
                 Err(e) => {
                     let err_resp = jsonrpc_error(Value::Null, -32700, format!("parse error: {e}"));
-                    let mut stdout = std::io::stdout().lock();
                     writeln!(stdout, "{err_resp}")?;
                     stdout.flush()?;
                     continue;
                 }
             };
             if let Some(resp) = self.handle_request(req).await {
-                let mut stdout = std::io::stdout().lock();
                 writeln!(stdout, "{resp}")?;
                 stdout.flush()?;
             }
@@ -362,7 +352,6 @@ impl McpServer {
 
         let mut report_path = input.report_path.clone();
         if let Some(ref p) = report_path {
-            validate_mcp_report_path(p)?;
             let bytes = serde_json::to_vec_pretty(&report)
                 .map_err(|e| McpToolError::runtime(format!("serialize report: {e}")))?;
             std::fs::write(p, bytes).map_err(|e| McpToolError::runtime(e.to_string()))?;
@@ -422,21 +411,6 @@ impl McpServer {
                 .map_err(|e| McpToolError::invalid(format!("invalid step_duration: {e}")))?,
             None => Duration::from_secs(2),
         };
-        if step_duration.is_zero() {
-            return Err(McpToolError::invalid("step_duration must be > 0"));
-        }
-        if let Some(max_dur) = self.policy.guardrails.max_duration
-            && step_duration > max_dur
-        {
-            return Err(McpToolError::guardrail(format!(
-                "step_duration {step_duration:?} exceeds MCP startup ceiling {max_dur:?}"
-            )));
-        }
-        let start_rps = input.start_rps.unwrap_or(50.0);
-        let step_rps = input.step_rps.unwrap_or(50.0);
-        if !start_rps.is_finite() || start_rps <= 0.0 || !step_rps.is_finite() || step_rps <= 0.0 {
-            return Err(McpToolError::invalid("start_rps and step_rps must be finite and > 0"));
-        }
         let max_rps = input
             .max_rps
             .unwrap_or_else(|| self.policy.guardrails.max_rate.unwrap_or(1000.0));
@@ -449,8 +423,8 @@ impl McpServer {
         }
 
         let opts = RampOptions {
-            start_rps,
-            step_rps,
+            start_rps: input.start_rps.unwrap_or(50.0),
+            step_rps: input.step_rps.unwrap_or(50.0),
             factor: None,
             step_duration,
             max_rps,
@@ -811,19 +785,4 @@ fn tool_definitions() -> Value {
             }
         }
     ])
-}
-
-fn validate_mcp_report_path(raw: &str) -> Result<(), McpToolError> {
-    if raw.trim().is_empty() || raw.contains('\0') {
-        return Err(McpToolError::invalid("report_path must be a non-empty valid path"));
-    }
-    let path = std::path::Path::new(raw);
-    for comp in path.components() {
-        if matches!(comp, std::path::Component::ParentDir) {
-            return Err(McpToolError::guardrail(
-                "report_path must not contain '..' path traversal components",
-            ));
-        }
-    }
-    Ok(())
 }

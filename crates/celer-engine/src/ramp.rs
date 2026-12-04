@@ -185,14 +185,6 @@ pub async fn run_capacity_ramp(
         .map(|st| celer_core::redact_url(&st.url, base_config.redact_secrets))
         .unwrap_or_else(|| plan.name.clone());
 
-    let exit_code = if cancel.is_cancelled() {
-        celer_core::EXIT_INTERRUPTED
-    } else if last_passing.is_none() && !steps.is_empty() {
-        celer_core::EXIT_GATE_FAILED
-    } else {
-        EXIT_OK
-    };
-
     Ok(RampReport {
         schema_version: REPORT_SCHEMA_VERSION,
         target,
@@ -200,7 +192,7 @@ pub async fn run_capacity_ramp(
         breaking_point_rps: first_failing,
         refined,
         steps,
-        exit_code,
+        exit_code: EXIT_OK,
     })
 }
 

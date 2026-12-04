@@ -36,7 +36,6 @@ pub struct StreamHeader {
 pub struct SampleStreamWriter<W: Write> {
     writer: W,
     encoding: StreamEncoding,
-    scratch: Vec<u8>,
 }
 
 impl<W: Write> SampleStreamWriter<W> {
@@ -68,34 +67,27 @@ impl<W: Write> SampleStreamWriter<W> {
                 writer.write_all(line.as_bytes())?;
             }
         }
-        Ok(Self {
-            writer,
-            encoding,
-            scratch: Vec::with_capacity(256),
-        })
+        Ok(Self { writer, encoding })
     }
 
     pub fn write_sample(&mut self, sample: &RequestSample) -> Result<(), CelerError> {
         match self.encoding {
             StreamEncoding::Bin => {
-                let mut buf = std::mem::take(&mut self.scratch);
-                buf.clear();
-                buf.extend_from_slice(&[0u8; 4]);
-                self.scratch = postcard::to_extend(sample, buf).map_err(|e| {
+                let bytes = postcard::to_allocvec(sample).map_err(|e| {
                     CelerError::RuntimeFailure(format!("failed to encode sample: {e}"))
                 })?;
-                let payload_len = self.scratch.len() - 4;
-                let len = u32::try_from(payload_len).map_err(|_| {
+                let len = u32::try_from(bytes.len()).map_err(|_| {
                     CelerError::RuntimeFailure("sample frame exceeds u32::MAX".into())
                 })?;
-                self.scratch[..4].copy_from_slice(&len.to_le_bytes());
-                self.writer.write_all(&self.scratch)?;
+                self.writer.write_all(&len.to_le_bytes())?;
+                self.writer.write_all(&bytes)?;
             }
             StreamEncoding::Ndjson => {
-                serde_json::to_writer(&mut self.writer, sample).map_err(|e| {
+                let mut line = serde_json::to_string(sample).map_err(|e| {
                     CelerError::RuntimeFailure(format!("failed to serialize NDJSON sample: {e}"))
                 })?;
-                self.writer.write_all(b"\n")?;
+                line.push('\n');
+                self.writer.write_all(line.as_bytes())?;
             }
         }
         Ok(())
@@ -190,9 +182,7 @@ fn read_ndjson_stream<R: Read>(reader: R) -> Result<DecodedStream, CelerError> {
         if trimmed.is_empty() {
             continue;
         }
-        if header.is_none()
-            && let Ok(NdjsonRecord::Header(h)) = serde_json::from_str::<NdjsonRecord>(trimmed)
-        {
+        if let Ok(NdjsonRecord::Header(h)) = serde_json::from_str::<NdjsonRecord>(trimmed) {
             header = Some(h);
             continue;
         }
@@ -234,7 +224,7 @@ pub fn aggregate_samples_to_report(
         let sec = (sample.completed_at_ns.saturating_sub(min_ns) / 1_000_000_000) as usize;
         if let Some(err) = sample.error {
             let lat_ns = sample.completed_at_ns.saturating_sub(sample.sent_at_ns);
-            worker.record_error(sample.request_id, err, lat_ns, &sample.phases);
+            worker.record_error(lat_ns, err, sample.request_id, &sample.phases);
         } else if let Some(status) = sample.status_code {
             let raw_ns = sample.completed_at_ns.saturating_sub(sample.sent_at_ns);
             let co_ns = if enable_co {

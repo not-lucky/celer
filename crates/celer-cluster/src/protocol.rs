@@ -67,8 +67,6 @@ pub enum CoordinatorMsg {
     StartPlan {
         config: Box<RunConfig>,
         plan: Box<ScenarioPlan>,
-        #[serde(default)]
-        step_bodies: Vec<Vec<Vec<u8>>>,
         worker_index: usize,
         total_workers: usize,
     },

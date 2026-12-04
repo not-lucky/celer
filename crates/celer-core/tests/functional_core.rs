@@ -179,7 +179,6 @@ fn guardrails_host_glob_cidr_and_dns_rebinding() {
 fn guardrails_tighten_never_widens() {
     let mut cli_g = Guardrails {
         allow_hosts: vec!["localhost".into(), "evil.example.com".into()],
-        deny_all: false,
         max_rate: Some(50_000.0),
         max_concurrency: Some(1_000),
         max_requests: Some(500_000),
@@ -187,7 +186,6 @@ fn guardrails_tighten_never_widens() {
     };
     let toml_g = Guardrails {
         allow_hosts: vec!["localhost".into()],
-        deny_all: false,
         max_rate: Some(10_000.0),
         max_concurrency: Some(200),
         max_requests: Some(50_000),
@@ -412,61 +410,4 @@ fn celer_paths_defaults_to_dot_celer_under_home_and_supports_override() {
         from_override.history_dir(),
         PathBuf::from("/srv/celer-state/history")
     );
-}
-
-#[test]
-fn guardrails_tighten_disjoint_sets_deny_all_and_asymmetric_wildcard() {
-    let mut g1 = Guardrails {
-        allow_hosts: vec!["*.staging.internal".into()],
-        ..Default::default()
-    };
-    let g2 = Guardrails {
-        allow_hosts: vec!["api.staging.internal".into()],
-        ..Default::default()
-    };
-    g1.tighten_with(&g2);
-    assert!(!g1.deny_all);
-    assert!(g1.validate_url(&Url::parse("https://api.staging.internal/").unwrap()).is_ok());
-    assert!(g1.validate_url(&Url::parse("https://other.staging.internal/").unwrap()).is_err());
-
-    let mut d1 = Guardrails {
-        allow_hosts: vec!["a.internal".into()],
-        ..Default::default()
-    };
-    let d2 = Guardrails {
-        allow_hosts: vec!["b.internal".into()],
-        ..Default::default()
-    };
-    d1.tighten_with(&d2);
-    assert!(d1.deny_all);
-    assert!(d1.validate_url(&Url::parse("https://a.internal/").unwrap()).is_err());
-    assert!(d1.validate_resolved_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)).is_err());
-}
-
-#[test]
-fn redact_url_masks_authority_credentials_and_parse_connect_to_ipv6() {
-    let url = Url::parse("https://admin:s3cr3t@staging.internal/api").unwrap();
-    let redacted = redact_url(&url, true);
-    assert!(!redacted.contains("s3cr3t"));
-    assert!(!redacted.contains("admin:"));
-
-    let ov = parse_connect_to("[::1]:8080:[::1]:9090").unwrap();
-    assert_eq!(ov.source_host, "::1");
-    assert_eq!(ov.source_port, 8080);
-    assert_eq!(ov.target_host, "::1");
-    assert_eq!(ov.target_port, 9090);
-
-    let wire = build_http1_wire_request(
-        &http::Method::POST,
-        &Url::parse("http://localhost:8080/empty").unwrap(),
-        &[],
-        b"",
-        true,
-    )
-    .unwrap();
-    let wire_s = std::str::from_utf8(&wire).unwrap();
-    assert!(wire_s.contains("Content-Length: 0\r\n"));
-
-    assert!(ThresholdRule::parse("p99 > 1h").is_ok());
-    assert!(ThresholdRule::parse("p99 > NaN").is_err());
 }

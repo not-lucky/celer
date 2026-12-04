@@ -16,7 +16,7 @@
 - **Scenarios, Replay & Capacity Discovery (`celer-scenarios`)**
   - Auto-detected inputs: URLs, `curl` commands (`--paste`), Vegeta/Siege target files, YAML workflows, `.hurl` suites, Nginx/JSON access logs (`celer replay`), and OpenAPI 3.x specs (`celer openapi`).
   - Bytecode-compiled templates, memory-mapped CSV/JSONL feeders, JSONPath/regex/header captures, assertions, and automated saturation discovery (`celer ramp --refine`).
-  - The isolated per-worker Lua 5.4 VM (`wrk`-compatible `setup`/`request`/`response`/`done` hooks) ships as a `celer-scenarios` library API behind the `lua` feature. It is wired into `celer` via `--lua <script.lua> <URL>`, running one isolated Lua 5.4 VM per worker thread.
+  - The isolated per-worker Lua 5.4 VM (`wrk`-compatible `setup`/`request`/`response`/`done` hooks) ships as a `celer-scenarios` library API behind the `lua` feature. It is not wired into the `celer` runner, so the default build links Lua 5.4 without a call site and `celer run` rejects `.lua` inputs.
 - **Observability, Reporting & History (`celer-tui`, `celer-report`, `celer-server`)**
   - Interactive `ratatui` TUI with live sparklines, latency heatmaps, request inspector, mid-run snapshots, and bookmarks.
   - Offline single-file HTML reports, versioned JSON (`schema_version: 1`), JUnit XML, CSV, Markdown, JSON Schema, Prometheus `/metrics` exporter, and an offline WebSocket Web UI (`--web-ui`).
@@ -127,10 +127,21 @@ cargo test --workspace
 
 Dual-licensed under `MIT OR Apache-2.0`.
 
-## Microbenchmarks
+## Benchmarks
 
-Celer ships Rust hot-path microbenchmarks (Criterion) covering the engine reactor, the metrics aggregation path, and scenario rendering:
+Celer includes both Rust hot-path microbenchmarks (`cargo bench --workspace`) and an end-to-end comparative benchmark suite ([`benchmarks/`](./benchmarks/README.md)) comparing Celer against `oha`, `wrk`, `h2load`, `hey`, `autocannon`, and `ab` across 7 scenarios (HTTP/1.1 peak throughput, concurrency scaling, payload sizes, pipelining, HTTP/2 `h2c`, open-loop constant-rate pacing with Coordinated Omission correction, and POST JSON).
 
 ```bash
+# Enter reproducible Nix benchmark shell (includes wrk, oha, hey, h2load, ab, vegeta, python3)
+nix develop .#bench
+
+# Run Rust internal microbenchmarks
 cargo bench --workspace
+
+# Run full comparative benchmark suite and regenerate charts
+cargo build --release -p celer-cli
+python3 benchmarks/run_benchmarks.py --celer target/release/celer
+python3 benchmarks/generate_charts.py
 ```
+
+See [`benchmarks/RESULTS.md`](./benchmarks/RESULTS.md) for measured throughput, latency percentiles, Peak RSS memory footprints, and charts.

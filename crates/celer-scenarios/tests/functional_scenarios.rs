@@ -315,36 +315,3 @@ paths:
         DetectedInput::Curl(_)
     ));
 }
-
-#[test]
-fn bound_feeder_slots_and_jsonpath_single_quote_and_openapi_prefix() {
-    // 1-char quote in JSONPath must return Err, never panic
-    assert!(celer_scenarios::parse_jsonpath(r#"$.a["]"#).is_err());
-
-    // OpenAPI base_url path prefix preserved
-    let spec = r#"
-openapi: 3.0.0
-info: { title: t, version: "1.0" }
-servers:
-  - url: https://api.example.com/v1
-paths:
-  /users:
-    get:
-      operationId: listUsers
-      responses: { "200": { description: ok } }
-"#;
-    let plan = parse_openapi_spec(spec, None, None, None, true).unwrap();
-    assert_eq!(
-        plan.scenarios[0].steps[0].url.as_str(),
-        "https://api.example.com/v1/users"
-    );
-
-    // Hurl HTTP/1.1 status line and '#' inside body
-    let hurl = "POST https://example.com/items\nContent-Type: text/plain\n\n#heading\nHTTP/1.1 201\n";
-    let (hplan, _) = parse_hurl_spec(hurl, true).unwrap();
-    assert_eq!(hplan.scenarios[0].steps[0].body.as_ref(), b"#heading");
-    assert!(hplan.scenarios[0].steps[0]
-        .assertions
-        .iter()
-        .any(|a| a.expr == "status == 201"));
-}

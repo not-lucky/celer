@@ -136,14 +136,7 @@ pub fn parse_openapi_spec(
                 }
             }
 
-            // Preserve any path prefix on `base_url` (e.g., `https://api.example.com/v1` + `/users`).
-            let base_prefix = base_url.as_str().trim_end_matches('/');
-            let combined = if resolved_path.starts_with('/') {
-                format!("{base_prefix}{resolved_path}")
-            } else {
-                format!("{base_prefix}/{resolved_path}")
-            };
-            let mut full_url = Url::parse(&combined).map_err(|e| {
+            let mut full_url = base_url.join(&resolved_path).map_err(|e| {
                 CelerError::ParseError(format!(
                     "failed to join OpenAPI path '{resolved_path}' with base_url '{base_url}': {e}"
                 ))
@@ -224,7 +217,6 @@ pub fn parse_openapi_spec(
         feeders: Vec::new(),
         scenarios,
         replay_schedule: None,
-        lua_script: None,
     })
 }
 

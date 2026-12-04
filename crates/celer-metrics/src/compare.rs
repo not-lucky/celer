@@ -344,14 +344,13 @@ pub fn compare_reports(
         let c_val = cand_lat.mean_ms;
         let delta_abs = c_val - b_val;
         let delta_pct = relative_delta_pct(b_val, c_val);
-        let (p_val, ci_low_abs, ci_high_abs) = welch_t_from_summary_with_alpha(
+        let (p_val, ci_low_abs, ci_high_abs) = welch_t_from_summary(
             base_lat.mean_ms,
             base_lat.stddev_ms,
             base_lat.count,
             cand_lat.mean_ms,
             cand_lat.stddev_ms,
             cand_lat.count,
-            alpha,
         );
         let (ci_low_pct, ci_high_pct) = scale_ci_pct(ci_low_abs, ci_high_abs, b_val);
         let classification = classify_metric(
@@ -691,29 +690,12 @@ pub fn extract_stratified_samples_ms(h: &Histogram<u64>, max_samples: usize) -> 
         }
         return out;
     }
-    // Single-pass stratified quantile grid preserving exact empirical CDF across the full tail.
+    // Stratified quantile grid preserving exact empirical CDF across the full tail.
     let mut out = Vec::with_capacity(max_samples);
-    let total_f = h.len() as f64;
-    let max_f = max_samples as f64;
-    let mut next_i = 0usize;
-    let mut next_target = ((0.5 / max_f) * total_f).ceil().max(1.0) as u64;
-    let mut cum = 0u64;
-    for v in h.iter_recorded() {
-        cum += v.count_at_value();
-        let ms = v.value_iterated_to() as f64 / 1_000_000.0;
-        while next_i < max_samples && cum >= next_target {
-            out.push(ms);
-            next_i += 1;
-            if next_i < max_samples {
-                next_target = (((next_i as f64 + 0.5) / max_f) * total_f).ceil().max(1.0) as u64;
-            }
-        }
-        if next_i >= max_samples {
-            break;
-        }
-    }
-    while out.len() < max_samples {
-        out.push(h.max() as f64 / 1_000_000.0);
+    for i in 0..max_samples {
+        let q = (i as f64 + 0.5) / (max_samples as f64);
+        let ns = h.value_at_quantile(q);
+        out.push(ns as f64 / 1_000_000.0);
     }
     out
 }
@@ -825,72 +807,36 @@ pub fn mann_whitney_u_p_value(baseline: &[f64], candidate: &[f64]) -> f64 {
         return 1.0;
     }
 
+    let mut combined: Vec<(f64, bool)> = Vec::with_capacity(n1 + n2);
+    for &v in baseline {
+        combined.push((v, false));
+    }
+    for &v in candidate {
+        combined.push((v, true));
+    }
+    combined.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+
     let n = (n1 + n2) as f64;
     let mut rank_sum_cand = 0.0f64;
     let mut tie_term = 0.0f64;
 
-    let both_sorted = baseline.windows(2).all(|w| w[0] <= w[1])
-        && candidate.windows(2).all(|w| w[0] <= w[1]);
-
-    if both_sorted {
-        // Zero-allocation O(N1 + N2) merge rank scan on pre-sorted stratified samples.
-        let mut i1 = 0usize;
-        let mut i2 = 0usize;
-        let mut pos = 0usize;
-        while i1 < n1 || i2 < n2 {
-            let group_val = match (baseline.get(i1), candidate.get(i2)) {
-                (Some(&a), Some(&b)) => a.min(b),
-                (Some(&a), None) => a,
-                (None, Some(&b)) => b,
-                (None, None) => break,
-            };
-            let mut b_cnt = 0usize;
-            while i1 < n1 && (baseline[i1] - group_val).abs() <= 1e-12 {
-                i1 += 1;
-                b_cnt += 1;
-            }
-            let mut c_cnt = 0usize;
-            while i2 < n2 && (candidate[i2] - group_val).abs() <= 1e-12 {
-                i2 += 1;
-                c_cnt += 1;
-            }
-            let total_cnt = b_cnt + c_cnt;
-            let avg_rank = ((pos + 1) + (pos + total_cnt)) as f64 / 2.0;
-            rank_sum_cand += (c_cnt as f64) * avg_rank;
-            if total_cnt > 1 {
-                let tc = total_cnt as f64;
-                tie_term += tc.powi(3) - tc;
-            }
-            pos += total_cnt;
+    let mut i = 0;
+    while i < combined.len() {
+        let mut j = i + 1;
+        while j < combined.len() && (combined[j].0 - combined[i].0).abs() <= 1e-12 {
+            j += 1;
         }
-    } else {
-        let mut combined: Vec<(f64, bool)> = Vec::with_capacity(n1 + n2);
-        for &v in baseline {
-            combined.push((v, false));
-        }
-        for &v in candidate {
-            combined.push((v, true));
-        }
-        combined.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-
-        let mut i = 0;
-        while i < combined.len() {
-            let mut j = i + 1;
-            while j < combined.len() && (combined[j].0 - combined[i].0).abs() <= 1e-12 {
-                j += 1;
+        let tie_count = (j - i) as f64;
+        let avg_rank = ((i + 1) + j) as f64 / 2.0;
+        for &(_, is_cand) in &combined[i..j] {
+            if is_cand {
+                rank_sum_cand += avg_rank;
             }
-            let tie_count = (j - i) as f64;
-            let avg_rank = ((i + 1) + j) as f64 / 2.0;
-            for &(_, is_cand) in &combined[i..j] {
-                if is_cand {
-                    rank_sum_cand += avg_rank;
-                }
-            }
-            if tie_count > 1.0 {
-                tie_term += tie_count.powi(3) - tie_count;
-            }
-            i = j;
         }
+        if tie_count > 1.0 {
+            tie_term += tie_count.powi(3) - tie_count;
+        }
+        i = j;
     }
 
     let n1_f = n1 as f64;
@@ -932,27 +878,6 @@ fn bootstrap_quantile_cis(
 
     let mut buf1 = Vec::with_capacity(n1);
     let mut buf2 = Vec::with_capacity(n2);
-    let idxs1: Vec<usize> = quantiles
-        .iter()
-        .map(|&q| {
-            if n1 == 0 {
-                0
-            } else {
-                (((q.clamp(0.0, 1.0)) * (n1 - 1) as f64).round() as usize).min(n1 - 1)
-            }
-        })
-        .collect();
-    let idxs2: Vec<usize> = quantiles
-        .iter()
-        .map(|&q| {
-            if n2 == 0 {
-                0
-            } else {
-                (((q.clamp(0.0, 1.0)) * (n2 - 1) as f64).round() as usize).min(n2 - 1)
-            }
-        })
-        .collect();
-    let ascending = quantiles.windows(2).all(|w| w[0] <= w[1]);
 
     for _ in 0..resamples {
         buf1.clear();
@@ -963,26 +888,13 @@ fn bootstrap_quantile_cis(
         for _ in 0..n2 {
             buf2.push(candidate[rng.gen_range(0..n2)]);
         }
-        if ascending && n1 > 0 && n2 > 0 {
-            let mut off1 = 0usize;
-            let mut off2 = 0usize;
-            for qi in 0..quantiles.len() {
-                let target1 = idxs1[qi];
-                let (_, &mut q1, _) = buf1[off1..].select_nth_unstable_by(target1 - off1, f64::total_cmp);
-                off1 = target1;
-                let target2 = idxs2[qi];
-                let (_, &mut q2, _) = buf2[off2..].select_nth_unstable_by(target2 - off2, f64::total_cmp);
-                off2 = target2;
-                deltas[qi].push(q2 - q1);
-            }
-        } else {
-            buf1.sort_unstable_by(f64::total_cmp);
-            buf2.sort_unstable_by(f64::total_cmp);
-            for (qi, &q) in quantiles.iter().enumerate() {
-                let q1 = sorted_quantile(&buf1, q);
-                let q2 = sorted_quantile(&buf2, q);
-                deltas[qi].push(q2 - q1);
-            }
+        buf1.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        buf2.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+
+        for (qi, &q) in quantiles.iter().enumerate() {
+            let q1 = sorted_quantile(&buf1, q);
+            let q2 = sorted_quantile(&buf2, q);
+            deltas[qi].push(q2 - q1);
         }
     }
 
@@ -992,7 +904,7 @@ fn bootstrap_quantile_cis(
     deltas
         .into_iter()
         .map(|mut d| {
-            d.sort_unstable_by(f64::total_cmp);
+            d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
             (sorted_quantile(&d, lo_q), sorted_quantile(&d, hi_q))
         })
         .collect()

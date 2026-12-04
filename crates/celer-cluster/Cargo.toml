@@ -17,6 +17,7 @@ celer-engine.workspace = true
 celer-metrics.workspace = true
 chrono.workspace = true
 core_affinity.workspace = true
+hdrhistogram.workspace = true
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true

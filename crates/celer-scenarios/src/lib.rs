@@ -16,15 +16,12 @@ pub use eval::{
     AssertionKind, CaptureKind, CompiledAssertion, CompiledCapture, JsonPathToken, ResponseView,
     eval_jsonpath, parse_jsonpath,
 };
-pub use feeder::{FeederBinding, FeederFormat, FeederStrategy, MmapFeeder};
+pub use feeder::{FeederFormat, FeederStrategy, MmapFeeder};
 pub use hurl::parse_hurl_spec;
 pub use openapi::{OpenApiOverrides, parse_openapi_spec};
 pub use replay::{ParsedReplay, ReplayEntry, parse_access_log};
 pub use targets::{UrlOrder, parse_siege_urls, parse_vegeta_targets};
-pub use template::{
-    AliasTable, SlotValue, VarTable, compile_template, has_placeholders, render_template,
-    render_template_slots,
-};
+pub use template::{AliasTable, VarTable, compile_template, has_placeholders, render_template};
 pub use yaml_workflow::{LoadedWorkflow, parse_yaml_workflow};
 
 use celer_core::{CelerError, ScenarioLoader, ScenarioPlan, ScenarioSource};

@@ -51,17 +51,14 @@ pub fn detect_input(raw: &str) -> Result<DetectedInput, CelerError> {
         }
         _ => {
             if path.exists() {
-                let lines = read_head_lines(&path, 30);
-                if let Some(first) = lines.iter().find(|l| !l.trim().is_empty())
-                    && (first.contains("HTTP/1.") || first.contains("HTTP/2"))
-                {
-                    return Ok(DetectedInput::AccessLog(path));
-                }
-                if lines
-                    .iter()
-                    .any(|l| l.contains("openapi:") || l.contains("\"openapi\""))
-                {
-                    return Ok(DetectedInput::OpenApi(path));
+                if let Ok(head) = std::fs::read_to_string(&path) {
+                    let first = head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                    if first.contains("HTTP/1.") || first.contains("HTTP/2") {
+                        return Ok(DetectedInput::AccessLog(path));
+                    }
+                    if head.contains("openapi:") || head.contains("\"openapi\"") {
+                        return Ok(DetectedInput::OpenApi(path));
+                    }
                 }
                 Ok(DetectedInput::YamlWorkflow(path))
             } else {
@@ -73,28 +70,14 @@ pub fn detect_input(raw: &str) -> Result<DetectedInput, CelerError> {
     }
 }
 
-fn read_head_lines(path: &Path, limit: usize) -> Vec<String> {
-    use std::io::{BufRead, BufReader};
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let mut reader = BufReader::new(file);
-    let mut out = Vec::with_capacity(limit);
-    let mut line = String::new();
-    for _ in 0..limit {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => out.push(line.clone()),
-        }
-    }
-    out
-}
-
 fn is_openapi_file(path: &Path) -> bool {
-    read_head_lines(path, 30)
-        .iter()
-        .any(|l| l.trim_start().starts_with("openapi:") || l.contains("\"openapi\""))
+    std::fs::read_to_string(path)
+        .map(|s| {
+            s.lines()
+                .take(30)
+                .any(|l| l.trim_start().starts_with("openapi:") || l.contains("\"openapi\""))
+        })
+        .unwrap_or(false)
 }
 
 /// Reads clipboard content for `celer --paste` (supports `CELER_CLIPBOARD` override for headless

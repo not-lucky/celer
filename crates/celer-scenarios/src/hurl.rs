@@ -110,7 +110,7 @@ pub fn parse_hurl_spec(
 
     for raw_line in contents.lines() {
         let trimmed = raw_line.trim();
-        if section != Section::Body && trimmed.starts_with('#') {
+        if trimmed.starts_with('#') {
             continue;
         }
 
@@ -136,13 +136,7 @@ pub fn parse_hurl_spec(
             continue;
         }
 
-        if let Some(status_rest) = trimmed
-            .strip_prefix("HTTP ")
-            .or_else(|| trimmed.strip_prefix("HTTP/1.0 "))
-            .or_else(|| trimmed.strip_prefix("HTTP/1.1 "))
-            .or_else(|| trimmed.strip_prefix("HTTP/2 "))
-            .or_else(|| trimmed.strip_prefix("HTTP/3 "))
-        {
+        if let Some(status_rest) = trimmed.strip_prefix("HTTP ") {
             let code_str = status_rest.split_whitespace().last().unwrap_or("").trim();
             if let Ok(code) = code_str.parse::<u16>() {
                 cur_assertions.push(AssertionRule {
@@ -236,7 +230,6 @@ pub fn parse_hurl_spec(
             steps,
         }],
         replay_schedule: None,
-        lua_script: None,
     };
     Ok((plan, vars))
 }

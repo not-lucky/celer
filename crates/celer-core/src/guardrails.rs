@@ -9,9 +9,6 @@ use url::Url;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Guardrails {
     pub allow_hosts: Vec<String>,
-    /// Set when tightening two non-empty `allow_hosts` lists produces an empty intersection.
-    #[serde(default)]
-    pub deny_all: bool,
     pub max_rate: Option<f64>,
     pub max_concurrency: Option<usize>,
     pub max_requests: Option<u64>,
@@ -21,35 +18,14 @@ pub struct Guardrails {
 impl Guardrails {
     /// Tightens `self` with stricter ceilings from `other` (never widens).
     pub fn tighten_with(&mut self, other: &Guardrails) {
-        self.deny_all |= other.deny_all;
-        if self.deny_all {
-            self.allow_hosts.clear();
-        } else if !other.allow_hosts.is_empty() {
+        if !other.allow_hosts.is_empty() {
             if self.allow_hosts.is_empty() {
                 self.allow_hosts = other.allow_hosts.clone();
             } else {
-                // Symmetric intersection: keep every pattern from `self` allowed by `other`
-                // and every narrower pattern from `other` allowed by `self`.
-                let mut merged = Vec::new();
-                for h in &self.allow_hosts {
-                    if other.allow_hosts.iter().any(|o| pattern_matches_host(o, h))
-                        && !merged.iter().any(|m: &String| m.eq_ignore_ascii_case(h))
-                    {
-                        merged.push(h.clone());
-                    }
-                }
-                for o in &other.allow_hosts {
-                    if self.allow_hosts.iter().any(|h| pattern_matches_host(h, o))
-                        && !merged.iter().any(|m: &String| m.eq_ignore_ascii_case(o))
-                    {
-                        merged.push(o.clone());
-                    }
-                }
-                self.allow_hosts = merged;
-                if self.allow_hosts.is_empty() {
-                    // Never fail open to unrestricted when two non-empty allowlists are disjoint.
-                    self.deny_all = true;
-                }
+                // Keep intersection-like behavior: if self already had patterns, retain those
+                // allowed by `other`.
+                self.allow_hosts
+                    .retain(|h| other.allow_hosts.iter().any(|o| pattern_matches_host(o, h)));
             }
         }
         if let Some(mr) = other.max_rate {
@@ -191,11 +167,6 @@ impl Guardrails {
 
     /// Validates a URL's host against `allow_hosts` before DNS resolution.
     pub fn validate_url(&self, url: &Url) -> Result<(), CelerError> {
-        if self.deny_all {
-            return Err(CelerError::GuardrailViolation(
-                "all hosts are denied by intersected --allow-host guardrails".into(),
-            ));
-        }
         if self.allow_hosts.is_empty() {
             return Ok(());
         }
@@ -220,18 +191,14 @@ impl Guardrails {
 
     /// Validates a resolved IP address pre-connect (DNS rebinding defense).
     pub fn validate_resolved_ip(&self, ip: IpAddr) -> Result<(), CelerError> {
-        if self.deny_all {
-            return Err(CelerError::GuardrailViolation(format!(
-                "resolved IP '{ip}' is denied by intersected --allow-host guardrails"
-            )));
-        }
         if self.allow_hosts.is_empty() {
             return Ok(());
         }
         // Only enforce IP-level check if at least one CIDR or IP literal is in allow_hosts.
-        let has_ip_or_cidr = self.allow_hosts.iter().any(|p| {
-            p.contains('/') || p.parse::<IpAddr>().is_ok() || p.eq_ignore_ascii_case("localhost")
-        });
+        let has_ip_or_cidr = self
+            .allow_hosts
+            .iter()
+            .any(|p| p.contains('/') || p.parse::<IpAddr>().is_ok() || p == "localhost");
         if !has_ip_or_cidr {
             return Ok(());
         }
@@ -272,10 +239,9 @@ pub fn pattern_matches_host(pattern: &str, host: &str) -> bool {
         return matched;
     }
     if let Some(suffix) = pat.strip_prefix("*.") {
-        let dot_pos = h.len().checked_sub(suffix.len() + 1);
-        return dot_pos.is_some_and(|idx| {
-            h.as_bytes()[idx] == b'.' && h[idx + 1..].eq_ignore_ascii_case(suffix)
-        });
+        return h.len() > suffix.len()
+            && h.to_ascii_lowercase()
+                .ends_with(&format!(".{}", suffix.to_ascii_lowercase()));
     }
     false
 }
@@ -332,41 +298,24 @@ pub fn redact_header_value(name: &str, value: &str, redact: bool) -> String {
     }
 }
 
-/// Redacts embedded URL credentials and sensitive query parameters (`token`, `api_key`, `secret`, `password`, `sig`).
+/// Redacts sensitive query parameters (`token`, `api_key`, `secret`, `password`, `sig`).
 pub fn redact_url(url: &Url, redact: bool) -> String {
-    if !redact {
+    if !redact || url.query().is_none() {
         return url.to_string();
     }
     const SENSITIVE_PARAMS: &[&str] = &["token", "api_key", "secret", "password", "sig"];
-    let has_auth = !url.username().is_empty() || url.password().is_some();
-    let has_sensitive_query = url.query().is_some()
-        && url
-            .query_pairs()
-            .any(|(k, _)| SENSITIVE_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p)));
-    if !has_auth && !has_sensitive_query {
-        return url.to_string();
-    }
-
     let mut cloned = url.clone();
-    if has_auth {
-        if !cloned.username().is_empty() {
-            let _ = cloned.set_username("REDACTED");
-        }
-        if cloned.password().is_some() {
-            let _ = cloned.set_password(Some("REDACTED"));
-        }
-    }
-    if has_sensitive_query {
-        let pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| {
-                if SENSITIVE_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p)) {
-                    (k.into_owned(), "[REDACTED]".to_string())
-                } else {
-                    (k.into_owned(), v.into_owned())
-                }
-            })
-            .collect();
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| {
+            if SENSITIVE_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p)) {
+                (k.into_owned(), "[REDACTED]".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    {
         let mut qp = cloned.query_pairs_mut();
         qp.clear();
         for (k, v) in &pairs {
@@ -484,7 +433,6 @@ impl ThresholdRule {
             || raw_val.ends_with("ms")
             || raw_val.ends_with('s')
             || raw_val.ends_with('m')
-            || raw_val.ends_with('h')
         {
             let dur = humantime::parse_duration(raw_val).map_err(|e| {
                 CelerError::ParseError(format!("invalid duration '{raw_val}': {e}"))
@@ -495,12 +443,6 @@ impl ThresholdRule {
                 CelerError::ParseError(format!("invalid numeric value '{raw_val}': {e}"))
             })?
         };
-
-        if !value.is_finite() {
-            return Err(CelerError::ParseError(format!(
-                "threshold value must be finite in '{expr}'"
-            )));
-        }
 
         Ok(Self {
             raw_expr: expr.to_string(),

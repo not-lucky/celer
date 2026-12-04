@@ -78,7 +78,7 @@ impl HistoryStore {
         let bytes = serde_json::to_vec_pretty(idx).map_err(|e| {
             CelerError::RuntimeFailure(format!("failed to serialize history index: {e}"))
         })?;
-        atomic_write_file(&self.index_path(), &bytes)?;
+        std::fs::write(self.index_path(), bytes)?;
         Ok(())
     }
 
@@ -99,7 +99,7 @@ impl HistoryStore {
         let bytes = serde_json::to_vec_pretty(report).map_err(|e| {
             CelerError::RuntimeFailure(format!("failed to serialize run report: {e}"))
         })?;
-        atomic_write_file(&file_path, &bytes)?;
+        std::fs::write(&file_path, bytes)?;
 
         let primary = report
             .latency
@@ -283,11 +283,4 @@ fn resolve_entry_id(entries: &[HistoryEntry], reference: &str) -> Result<u64, Ce
     Err(CelerError::ParseError(format!(
         "unrecognized history reference '{reference}'"
     )))
-}
-
-fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), CelerError> {
-    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dest)?;
-    Ok(())
 }

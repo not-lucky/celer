@@ -5,31 +5,19 @@ use rand::{Rng, SeedableRng};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Sleep threshold (50 µs): waits longer than 50 µs park in the kernel hrtimer / Tokio driver
+/// Sleep threshold (50 µs): waits longer than 50 µs park in Tokio's timer/epoll driver
 /// rather than busy-yielding, avoiding CPU starvation of the target server at high RPS.
 const SLEEP_THRESHOLD_NS: u64 = 50_000;
-/// Early-wake margin for Linux `timerfd` hrtimer sleeps (30 µs) so wakeups land before deadline.
-#[cfg(target_os = "linux")]
-const TIMERFD_MARGIN_NS: u64 = 30_000;
-/// Threshold above which non-Linux fallback wakes early (500 µs margin).
-#[cfg(not(target_os = "linux"))]
+/// Threshold above which we wake slightly early (500 µs margin) for low-rate precision.
 const LONG_SLEEP_THRESHOLD_NS: u64 = 2_000_000;
-/// Early-wake margin for non-Linux long (>2 ms) sleeps.
-#[cfg(not(target_os = "linux"))]
+/// Early-wake margin for long (>2 ms) sleeps.
 const LONG_SLEEP_MARGIN_NS: u64 = 500_000;
 /// Final synchronous TSC spin threshold (5 µs) for microsecond arrival precision.
 const FINAL_SPIN_NS: u64 = 5_000;
 /// Epoch interval (10 ms) for reading `LiveControl` or staged interpolation without hot-path atomics.
 const CONTROL_EPOCH_NS: u64 = 10_000_000;
 
-#[cfg(target_os = "linux")]
-enum TimerFdState {
-    Uninitialized,
-    Ready(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>),
-    Unavailable,
-}
-
-/// High-precision open-loop TSC pacer with hybrid hrtimer sleep + spin and worker phase staggering.
+/// High-precision open-loop TSC pacer with hybrid sleep + spin and worker phase staggering.
 pub struct Pacer {
     clock: Clock,
     distribution: ArrivalDistribution,
@@ -41,8 +29,6 @@ pub struct Pacer {
     start_raw: u64,
     last_epoch_ns: u64,
     stages: Option<Vec<LoadStage>>,
-    #[cfg(target_os = "linux")]
-    timerfd: TimerFdState,
     pub delayed_ticks: u64,
 }
 
@@ -95,8 +81,6 @@ impl Pacer {
             start_raw,
             last_epoch_ns: 0,
             stages,
-            #[cfg(target_os = "linux")]
-            timerfd: TimerFdState::Uninitialized,
             delayed_ticks: 0,
         }
     }
@@ -137,31 +121,35 @@ impl Pacer {
                 self.update_rate(now_ns, control);
             }
 
-            let dispatched_at_ns = if now_ns < self.next_deadline_ns {
+            if now_ns < self.next_deadline_ns {
                 let remaining_ns = self.next_deadline_ns - now_ns;
                 if remaining_ns > SLEEP_THRESHOLD_NS {
-                    if !self.sleep_precise(remaining_ns, cancel).await {
-                        return None;
+                    let sleep_ns = if remaining_ns > LONG_SLEEP_THRESHOLD_NS {
+                        remaining_ns.saturating_sub(LONG_SLEEP_MARGIN_NS)
+                    } else {
+                        remaining_ns
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return None,
+                        _ = tokio::time::sleep(Duration::from_nanos(sleep_ns)) => {}
                     }
                     continue;
                 } else if remaining_ns > FINAL_SPIN_NS {
                     tokio::task::yield_now().await;
                     continue;
                 } else {
-                    loop {
-                        let t = self.clock.delta_as_nanos(self.start_raw, self.clock.raw());
-                        if t >= self.next_deadline_ns {
-                            break t;
-                        }
+                    while self.clock.delta_as_nanos(self.start_raw, self.clock.raw())
+                        < self.next_deadline_ns
+                    {
                         std::hint::spin_loop();
                     }
                 }
-            } else {
-                if now_ns - self.next_deadline_ns > 1_000_000 {
-                    self.delayed_ticks += 1;
-                }
-                now_ns
-            };
+            } else if now_ns - self.next_deadline_ns > 1_000_000 {
+                self.delayed_ticks += 1;
+            }
+
+            let dispatched_at_ns = self.clock.delta_as_nanos(self.start_raw, self.clock.raw());
             let scheduled_at_ns = self.next_deadline_ns;
             let expected_interval_ns = self.sample_interval_ns();
             self.next_deadline_ns = self.next_deadline_ns.saturating_add(expected_interval_ns);
@@ -171,73 +159,6 @@ impl Pacer {
                 dispatched_at_ns,
                 expected_interval_ns,
             });
-        }
-    }
-
-    /// Parks the pacer task until shortly before the deadline. Returns `false` if cancelled.
-    /// On Linux, uses a single per-pacer `timerfd` (`CLOCK_MONOTONIC`) for ~20–50 µs hrtimer
-    /// accuracy at 0% idle CPU, avoiding Tokio's 1 ms timer-wheel granularity.
-    async fn sleep_precise(&mut self, remaining_ns: u64, cancel: &CancellationToken) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            if matches!(self.timerfd, TimerFdState::Uninitialized) {
-                self.timerfd = init_timerfd();
-            }
-            if let TimerFdState::Ready(ref afd) = self.timerfd {
-                let arm_ns = remaining_ns.saturating_sub(TIMERFD_MARGIN_NS).max(1_000);
-                if arm_timerfd(afd.get_ref(), arm_ns) {
-                    loop {
-                        let readable = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return false,
-                            r = afd.readable() => r,
-                        };
-                        match readable {
-                            Ok(mut guard) => {
-                                let mut expirations = 0u64;
-                                // SAFETY: `afd` owns a valid non-blocking timerfd; `expirations` is an 8-byte stack buffer.
-                                let n = unsafe {
-                                    libc::read(
-                                        std::os::fd::AsRawFd::as_raw_fd(afd.get_ref()),
-                                        (&mut expirations as *mut u64).cast::<libc::c_void>(),
-                                        size_of::<u64>(),
-                                    )
-                                };
-                                if n == size_of::<u64>() as isize {
-                                    // Clear readiness so the next arm waits for a fresh kernel expiration.
-                                    guard.clear_ready();
-                                    return true;
-                                }
-                                let err = std::io::Error::last_os_error();
-                                if err.kind() == std::io::ErrorKind::WouldBlock {
-                                    guard.clear_ready();
-                                    continue;
-                                }
-                                return true;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => false,
-                _ = tokio::time::sleep(Duration::from_nanos(remaining_ns)) => true,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let sleep_ns = if remaining_ns > LONG_SLEEP_THRESHOLD_NS {
-                remaining_ns.saturating_sub(LONG_SLEEP_MARGIN_NS)
-            } else {
-                remaining_ns
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => false,
-                _ = tokio::time::sleep(Duration::from_nanos(sleep_ns)) => true,
-            }
         }
     }
 
@@ -266,52 +187,6 @@ impl Pacer {
                 ((-u.ln() * mean_ns) as u64).max(1)
             }
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn init_timerfd() -> TimerFdState {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    // SAFETY: `timerfd_create` with valid clock/flags returns a new owned fd or -1 on error.
-    let fd = unsafe {
-        libc::timerfd_create(
-            libc::CLOCK_MONOTONIC,
-            libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return TimerFdState::Unavailable;
-    }
-    // SAFETY: `fd` was just returned as a valid owned file descriptor by `timerfd_create`.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: `owned` is a freshly created `OwnedFd` with exclusive ownership; it remains
-    // open and valid for the entire lifetime of the returned `AsyncFd`.
-    match unsafe { tokio::io::unix::AsyncFd::register(owned) } {
-        Ok(afd) => TimerFdState::Ready(afd),
-        Err(_) => TimerFdState::Unavailable,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn arm_timerfd(fd: &std::os::fd::OwnedFd, delay_ns: u64) -> bool {
-    let spec = libc::itimerspec {
-        it_interval: libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        },
-        it_value: libc::timespec {
-            tv_sec: (delay_ns / 1_000_000_000) as libc::time_t,
-            tv_nsec: (delay_ns % 1_000_000_000) as libc::c_long,
-        },
-    };
-    // SAFETY: `fd` is a valid owned timerfd and `spec` is a valid initialized `itimerspec`.
-    unsafe {
-        libc::timerfd_settime(
-            std::os::fd::AsRawFd::as_raw_fd(fd),
-            0,
-            &spec,
-            std::ptr::null_mut(),
-        ) == 0
     }
 }
 

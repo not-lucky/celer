@@ -11,11 +11,9 @@ use celer_core::{
 };
 use celer_metrics::{MetricsAggregator, WorkerMetrics};
 use celer_scenarios::{
-    AliasTable, AssertionKind, CaptureKind, CompiledAssertion, CompiledCapture, FeederBinding,
-    FeederStrategy, MmapFeeder, ResponseView, SlotValue, VarTable, compile_template,
-    has_placeholders, render_template_slots,
+    AliasTable, CompiledAssertion, CompiledCapture, FeederStrategy, MmapFeeder, ResponseView,
+    VarTable, compile_template, has_placeholders, render_template,
 };
-use celer_core::TemplateSegment;
 use chrono::Utc;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Uri};
@@ -35,15 +33,6 @@ struct CompiledStepRuntime {
     step: ScenarioStep,
     captures: Vec<CompiledCapture>,
     assertions: Vec<CompiledAssertion>,
-    needs_body: bool,
-    needs_headers: bool,
-    needs_json: bool,
-    /// Pre-resolved origin index when this step's URL has no placeholders.
-    static_origin_idx: Option<usize>,
-    /// Pre-compiled HTTP/1.1 wire bytes when this step is static and Lean HTTP/1.1 is eligible.
-    static_wire: Option<Bytes>,
-    /// Pre-compiled HTTP/1.1 wire template (headers + static-length body) for zero-parse dynamic Lean HTTP/1.1.
-    lean_wire_template: Option<Vec<TemplateSegment>>,
 }
 
 struct CompiledScenarioRuntime {
@@ -54,9 +43,7 @@ struct PreparedScenarioBundle {
     scenarios: Vec<CompiledScenarioRuntime>,
     alias: AliasTable,
     vars: VarTable,
-    feeders: Vec<(Arc<MmapFeeder>, FeederBinding)>,
-    static_origins: Vec<PreparedOrigin>,
-    can_use_lean_http1: bool,
+    feeders: Vec<Arc<MmapFeeder>>,
 }
 
 struct PreparedOrigin {
@@ -78,9 +65,6 @@ struct PreparedStaticBundle {
     origins: Vec<PreparedOrigin>,
     scenarios: Vec<StaticScenarioRuntime>,
     alias: AliasTable,
-    /// When all scenarios have equal weight, 1 step each, no think time, and share 1 origin
-    /// (e.g. `--urls` pointing at one host), cycle pre-compiled wire requests in O(1) round-robin.
-    uniform_single_origin_reqs: Option<Vec<Bytes>>,
 }
 
 enum ExecutionBundle {
@@ -179,32 +163,11 @@ async fn build_static_lean_bundle(
         scenarios.push(StaticScenarioRuntime { steps });
     }
 
-    let all_equal_weight = weights
-        .first()
-        .is_some_and(|&w0| weights.iter().all(|&w| (w - w0).abs() <= 1e-9));
-    let uniform_single_origin_reqs = if origins.len() == 1
-        && all_equal_weight
-        && !scenarios.is_empty()
-        && scenarios
-            .iter()
-            .all(|sc| sc.steps.len() == 1 && sc.steps[0].think_time.is_none())
-    {
-        Some(
-            scenarios
-                .iter()
-                .map(|sc| sc.steps[0].wire_req.clone())
-                .collect(),
-        )
-    } else {
-        None
-    };
-
     let alias = AliasTable::build(&weights);
     Ok(PreparedStaticBundle {
         origins,
         scenarios,
         alias,
-        uniform_single_origin_reqs,
     })
 }
 
@@ -237,15 +200,9 @@ pub async fn run_scenario_plan(
         )
     } else {
         // Build shared VarTable, compiled captures/assertions, O(1) Vose AliasTable, and mmap feeders.
-        let can_use_lean_http1 = !config.protocol.http2
-            && config.protocol.proxy.is_none()
-            && config.protocol.follow_redirects == 0
-            && config.engine_mode != EngineMode::Hyper;
         let mut vars = VarTable::new();
         let mut compiled_scenarios = Vec::with_capacity(plan.scenarios.len());
         let mut weights = Vec::with_capacity(plan.scenarios.len());
-        let mut origin_map: HashMap<(String, String, u16), usize> = HashMap::new();
-        let mut static_origins: Vec<PreparedOrigin> = Vec::new();
 
         for sc in &plan.scenarios {
             weights.push(sc.weight.max(0.0001));
@@ -254,16 +211,26 @@ pub async fn run_scenario_plan(
                 let mut step_clone = st.clone();
                 let raw_url = step_clone.url.as_str().to_string();
                 let body_str = String::from_utf8_lossy(&step_clone.body).into_owned();
-                let url_has_dyn = has_placeholders(&raw_url);
-                let body_has_dyn = has_placeholders(&body_str);
-                let hdrs_have_dyn = step_clone
-                    .headers
-                    .iter()
-                    .any(|(k, v)| has_placeholders(k) || has_placeholders(v));
                 let has_dyn = matches!(step_clone.compiled, CompiledRequest::BytecodeTemplate(_))
-                    || url_has_dyn
-                    || body_has_dyn
-                    || hdrs_have_dyn;
+                    || has_placeholders(&raw_url)
+                    || has_placeholders(&body_str)
+                    || step_clone
+                        .headers
+                        .iter()
+                        .any(|(k, v)| has_placeholders(k) || has_placeholders(v));
+                if has_dyn && !matches!(step_clone.compiled, CompiledRequest::BytecodeTemplate(_)) {
+                    let mut tmpl = format!("{} {}\n", step_clone.method, raw_url);
+                    for (k, v) in &step_clone.headers {
+                        tmpl.push_str(k);
+                        tmpl.push_str(": ");
+                        tmpl.push_str(v);
+                        tmpl.push('\n');
+                    }
+                    tmpl.push('\n');
+                    tmpl.push_str(&body_str);
+                    step_clone.compiled =
+                        CompiledRequest::BytecodeTemplate(compile_template(&tmpl, &mut vars));
+                }
 
                 let mut caps = Vec::with_capacity(step_clone.captures.len());
                 for c in &step_clone.captures {
@@ -274,12 +241,15 @@ pub async fn run_scenario_plan(
                     asserts.push(CompiledAssertion::compile(a)?);
                 }
 
-                if has_dyn {
-                    let mut tmpl = format!("{} {}\n", step_clone.method, raw_url);
-                    let any_in_fields = url_has_dyn || body_has_dyn || hdrs_have_dyn;
-                    if any_in_fields
-                        || !matches!(step_clone.compiled, CompiledRequest::BytecodeTemplate(_))
-                    {
+                if matches!(step_clone.compiled, CompiledRequest::BytecodeTemplate(_)) {
+                    let mut tmpl = format!("{} {}\n", step_clone.method, step_clone.url.as_str());
+                    let any_in_fields = has_placeholders(step_clone.url.as_str())
+                        || has_placeholders(&body_str)
+                        || step_clone
+                            .headers
+                            .iter()
+                            .any(|(k, v)| has_placeholders(k) || has_placeholders(v));
+                    if any_in_fields {
                         for (k, v) in &step_clone.headers {
                             tmpl.push_str(k);
                             tmpl.push_str(": ");
@@ -293,111 +263,10 @@ pub async fn run_scenario_plan(
                     }
                 }
 
-                let needs_json = caps
-                    .iter()
-                    .any(|c| matches!(c.kind, CaptureKind::JsonPath(_)))
-                    || asserts.iter().any(|a| {
-                        matches!(
-                            a.kind,
-                            AssertionKind::JsonPathEq(_, _) | AssertionKind::JsonPathExists(_)
-                        )
-                    });
-                let needs_body = needs_json
-                    || caps
-                        .iter()
-                        .any(|c| matches!(c.kind, CaptureKind::Regex(_) | CaptureKind::XPath(_)))
-                    || asserts.iter().any(|a| {
-                        matches!(
-                            a.kind,
-                            AssertionKind::BodyContains(_) | AssertionKind::BodyRegex(_)
-                        )
-                    });
-                let needs_headers = caps
-                    .iter()
-                    .any(|c| matches!(c.kind, CaptureKind::Header(_)))
-                    || asserts
-                        .iter()
-                        .any(|a| matches!(a.kind, AssertionKind::HeaderEq(_, _)));
-
-                let static_origin_idx = if !url_has_dyn {
-                    let key = (
-                        step_clone.url.scheme().to_ascii_lowercase(),
-                        step_clone.url.host_str().unwrap_or("").to_ascii_lowercase(),
-                        step_clone.url.port_or_known_default().unwrap_or(80),
-                    );
-                    if let Some(&idx) = origin_map.get(&key) {
-                        Some(idx)
-                    } else if let Ok(dns) =
-                        DnsCache::new(&step_clone.url, &config.dns, &config.guardrails).await
-                    {
-                        let tls = if step_clone.url.scheme().eq_ignore_ascii_case("https") {
-                            let alpn = if config.protocol.http2 {
-                                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-                            } else {
-                                vec![b"http/1.1".to_vec()]
-                            };
-                            TlsContext::build(&step_clone.url, &config.tls, alpn).ok()
-                        } else {
-                            None
-                        };
-                        let idx = static_origins.len();
-                        static_origins.push(PreparedOrigin { dns, tls });
-                        origin_map.insert(key, idx);
-                        Some(idx)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let (static_wire, lean_wire_template) =
-                    if can_use_lean_http1 && static_origin_idx.is_some() {
-                        if !has_dyn {
-                            let m = Method::from_bytes(step_clone.method.as_bytes())
-                                .unwrap_or(Method::GET);
-                            let w = celer_core::build_http1_wire_request(
-                                &m,
-                                &step_clone.url,
-                                &step_clone.headers,
-                                &step_clone.body,
-                                config.protocol.keep_alive,
-                            )
-                            .ok();
-                            (w, None)
-                        } else if !url_has_dyn && !body_has_dyn {
-                            // Dynamic headers with static URL & body -> compile direct HTTP/1.1 wire template!
-                            let m = Method::from_bytes(step_clone.method.as_bytes())
-                                .unwrap_or(Method::GET);
-                            if let Ok(raw_wire) = celer_core::build_http1_wire_request(
-                                &m,
-                                &step_clone.url,
-                                &step_clone.headers,
-                                &step_clone.body,
-                                config.protocol.keep_alive,
-                            ) && let Ok(wire_str) = std::str::from_utf8(&raw_wire)
-                            {
-                                (None, Some(compile_template(wire_str, &mut vars)))
-                            } else {
-                                (None, None)
-                            }
-                        } else {
-                            (None, None)
-                        }
-                    } else {
-                        (None, None)
-                    };
-
                 steps.push(CompiledStepRuntime {
                     step: step_clone,
                     captures: caps,
                     assertions: asserts,
-                    needs_body,
-                    needs_headers,
-                    needs_json,
-                    static_origin_idx,
-                    static_wire,
-                    lean_wire_template,
                 });
             }
             compiled_scenarios.push(CompiledScenarioRuntime { steps });
@@ -407,9 +276,7 @@ pub async fn run_scenario_plan(
         let mut feeders = Vec::with_capacity(plan.feeders.len());
         for df in &plan.feeders {
             let strat = FeederStrategy::parse(&df.strategy)?;
-            let feeder = MmapFeeder::open(&df.name, Path::new(&df.path), strat)?;
-            let binding = feeder.bind(&vars);
-            feeders.push((feeder, binding));
+            feeders.push(MmapFeeder::open(&df.name, Path::new(&df.path), strat)?);
         }
 
         let bundle = Arc::new(PreparedScenarioBundle {
@@ -417,15 +284,8 @@ pub async fn run_scenario_plan(
             alias,
             vars,
             feeders,
-            static_origins,
-            can_use_lean_http1,
         });
-        let mode = if can_use_lean_http1 {
-            EngineMode::LeanHttp1
-        } else {
-            EngineMode::Hyper
-        };
-        (ExecutionBundle::DynamicHyper(bundle), mode)
+        (ExecutionBundle::DynamicHyper(bundle), EngineMode::Hyper)
     };
 
     // Determine worker count & concurrency
@@ -458,7 +318,7 @@ pub async fn run_scenario_plan(
 
     let mut handles = Vec::with_capacity(worker_count);
     for worker_idx in 0..worker_count {
-        let core_id = if config.worker_model == WorkerModel::ThreadPerCore && core_ids.len() > 2 {
+        let core_id = if config.worker_model == WorkerModel::ThreadPerCore && !core_ids.is_empty() {
             Some(core_ids[worker_idx % core_ids.len()])
         } else {
             None
@@ -484,47 +344,6 @@ pub async fn run_scenario_plan(
             if (worker_idx as u64) < r { b + 1 } else { b }
         });
 
-        #[cfg(target_os = "linux")]
-        if let ExecutionBundle::StaticLean(ref sb) = bnd
-            && matches!(cfg.load_model, LoadModel::ClosedLoop { think_time: None, .. })
-            && let Some(ref reqs) = sb.uniform_single_origin_reqs
-            && sb.origins.len() == 1
-            && sb.origins[0].tls.is_none()
-            && cfg.worker_model != WorkerModel::IoUring
-            && let Some(addrs) = sb.origins[0].dns.cached_addrs()
-        {
-            let epoll_cfg = crate::epoll_http1::EpollHttp1Config {
-                worker_idx,
-                local_vus,
-                worker_quota,
-                addrs,
-                local_addrs: cfg.protocol.local_addrs.clone(),
-                wire_reqs: reqs.clone(),
-                pipelined_wire: reqs[0].clone(),
-                pipeline_depth: 1,
-                keep_alive: cfg.protocol.keep_alive,
-                decompress: cfg.protocol.decompress,
-                record_phase_timings: cfg.record_phase_timings,
-                timeout: cfg.timeout,
-                warmup: cfg.warmup,
-                duration: cfg.duration.filter(|d| !d.is_zero()),
-                drain_timeout: cfg.drain_timeout,
-            };
-            let handle = std::thread::Builder::new()
-                .name(format!("celer-sc-ep{worker_idx}"))
-                .spawn(move || {
-                    if let Some(cid) = core_id {
-                        let _ = core_affinity::set_for_current(cid);
-                    }
-                    crate::epoll_http1::run_epoll_http1_worker(epoll_cfg, wd, tok, None)
-                })
-                .map_err(|e| {
-                    CelerError::RuntimeFailure(format!("failed to spawn scenario worker: {e}"))
-                })?;
-            handles.push(handle);
-            continue;
-        }
-
         let handle = std::thread::Builder::new()
             .name(format!("celer-sc-w{worker_idx}"))
             .spawn(move || {
@@ -533,7 +352,6 @@ pub async fn run_scenario_plan(
                 }
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
-                    .max_io_events_per_tick(4096)
                     .build()
                     .expect("failed to build scenario worker runtime");
                 let local = LocalSet::new();
@@ -626,15 +444,6 @@ async fn run_scenario_worker(
     )));
 
     let stop = CancellationToken::new();
-    let stop_flag = Rc::new(std::cell::Cell::new(false));
-    {
-        let sf = stop_flag.clone();
-        let st = stop.clone();
-        tokio::task::spawn_local(async move {
-            st.cancelled().await;
-            sf.set(true);
-        });
-    }
     let stop_ext = stop.clone();
     tokio::task::spawn_local(async move {
         external_cancel.cancelled().await;
@@ -653,25 +462,6 @@ async fn run_scenario_worker(
 
     let shared_cfg = Rc::new(config);
     let start_raw = clock.raw();
-    let current_elapsed_secs = Rc::new(std::cell::Cell::new(0usize));
-    let elapsed_ticker = {
-        let es = current_elapsed_secs.clone();
-        let clk_t = clock.clone();
-        let st_t = stop.clone();
-        tokio::task::spawn_local(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = st_t.cancelled() => break,
-                    _ = ticker.tick() => {
-                        let ns = clk_t.delta_as_nanos(start_raw, clk_t.raw());
-                        es.set((ns / 1_000_000_000) as usize);
-                    }
-                }
-            }
-        })
-    };
     let mut vu_handles = Vec::with_capacity(local_vus);
 
     match bundle {
@@ -686,8 +476,6 @@ async fn run_scenario_worker(
                 let bnd = static_bundle.clone();
                 let clk = clock.clone();
                 let stop_tok = stop.clone();
-                let sf = stop_flag.clone();
-                let es = current_elapsed_secs.clone();
                 let wd = watchdog_counters.clone();
                 let m = metrics.clone();
                 let seed = shared_cfg
@@ -697,14 +485,12 @@ async fn run_scenario_worker(
 
                 vu_handles.push(tokio::task::spawn_local(async move {
                     run_static_scenario_vu(
-                        vu_idx,
                         vu_quota,
                         cfg,
                         bnd,
                         clk,
-                        es,
+                        start_raw,
                         stop_tok,
-                        sf,
                         wd,
                         m,
                         SmallRng::seed_from_u64(seed),
@@ -724,8 +510,6 @@ async fn run_scenario_worker(
                 let bnd = dyn_bundle.clone();
                 let clk = clock.clone();
                 let stop_tok = stop.clone();
-                let sf = stop_flag.clone();
-                let es = current_elapsed_secs.clone();
                 let wd = watchdog_counters.clone();
                 let m = metrics.clone();
                 let seed = shared_cfg
@@ -739,9 +523,8 @@ async fn run_scenario_worker(
                         cfg,
                         bnd,
                         clk,
-                        es,
+                        start_raw,
                         stop_tok,
-                        sf,
                         wd,
                         m,
                         SmallRng::seed_from_u64(seed),
@@ -752,14 +535,9 @@ async fn run_scenario_worker(
         }
     }
 
-    let drain_deadline = tokio::time::Instant::now() + shared_cfg.drain_timeout;
     for h in vu_handles {
-        if tokio::time::timeout_at(drain_deadline, h).await.is_err() {
-            break;
-        }
+        let _ = h.await;
     }
-    elapsed_ticker.abort();
-    let _ = elapsed_ticker.await;
 
     Rc::try_unwrap(metrics)
         .unwrap_or_else(|_| panic!("all scenario VU tasks completed"))
@@ -768,75 +546,16 @@ async fn run_scenario_worker(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_static_scenario_vu(
-    vu_idx: usize,
     quota: Option<u64>,
     config: Rc<RunConfig>,
     bundle: Arc<PreparedStaticBundle>,
     clock: Clock,
-    current_elapsed_secs: Rc<std::cell::Cell<usize>>,
+    start_raw: u64,
     stop: CancellationToken,
-    stop_flag: Rc<std::cell::Cell<bool>>,
     watchdog_counters: Arc<WatchdogCounters>,
     metrics: Rc<RefCell<WorkerMetrics>>,
     mut rng: SmallRng,
 ) {
-    // Ultra-fast single-origin round-robin path for uniform multi-URL workloads (`--urls`).
-    if let Some(reqs) = &bundle.uniform_single_origin_reqs {
-        let origin = &bundle.origins[0];
-        let mut conn = LeanConnection::new(
-            origin.dns.clone(),
-            origin.tls.clone(),
-            config.protocol.local_addrs.clone(),
-            watchdog_counters,
-            config.protocol.keep_alive,
-            config.record_phase_timings,
-        );
-        if config.protocol.decompress {
-            conn.set_decompress(true);
-        }
-        let len = reqs.len();
-        let mut idx = vu_idx % len;
-        let mut sent = 0u64;
-        loop {
-            if stop_flag.get() {
-                break;
-            }
-            if let Some(q) = quota
-                && sent >= q
-            {
-                break;
-            }
-            let wire_req = &reqs[idx];
-            idx += 1;
-            if idx == len {
-                idx = 0;
-            }
-            sent += 1;
-            match conn.execute(wire_req, config.timeout, &clock).await {
-                Ok(resp) => {
-                    let elapsed_s = current_elapsed_secs.get();
-                    metrics.borrow_mut().record_success(
-                        resp.status_code,
-                        resp.raw_latency_ns,
-                        None,
-                        None,
-                        &resp.phases,
-                        resp.bytes_sent,
-                        resp.bytes_received,
-                        elapsed_s,
-                        config.record_phase_timings,
-                    );
-                }
-                Err((kind, phases, elapsed_ns)) => {
-                    metrics
-                        .borrow_mut()
-                        .record_error(sent, kind, elapsed_ns, &phases);
-                }
-            }
-        }
-        return;
-    }
-
     let mut conns: Vec<LeanConnection> = bundle
         .origins
         .iter()
@@ -856,7 +575,7 @@ async fn run_static_scenario_vu(
     let mut req_id = 0u64;
 
     loop {
-        if stop_flag.get() {
+        if stop.is_cancelled() {
             break;
         }
         if let Some(q) = quota
@@ -871,7 +590,7 @@ async fn run_static_scenario_vu(
 
         let mut aborted = false;
         for step in &scenario.steps {
-            if stop_flag.get() {
+            if stop.is_cancelled() {
                 break;
             }
             req_id += 1;
@@ -881,7 +600,8 @@ async fn run_static_scenario_vu(
                 .await
             {
                 Ok(resp) => {
-                    let elapsed_s = current_elapsed_secs.get();
+                    let elapsed_s = (clock.delta_as_nanos(start_raw, resp.completed_raw)
+                        / 1_000_000_000) as usize;
                     metrics.borrow_mut().record_success(
                         resp.status_code,
                         resp.raw_latency_ns,
@@ -925,41 +645,20 @@ async fn run_scenario_vu(
     config: Rc<RunConfig>,
     bundle: Arc<PreparedScenarioBundle>,
     clock: Clock,
-    current_elapsed_secs: Rc<std::cell::Cell<usize>>,
+    start_raw: u64,
     stop: CancellationToken,
-    stop_flag: Rc<std::cell::Cell<bool>>,
     watchdog_counters: Arc<WatchdogCounters>,
     metrics: Rc<RefCell<WorkerMetrics>>,
     mut rng: SmallRng,
 ) {
-    let mut lean_conns: Vec<LeanConnection> = if bundle.can_use_lean_http1 {
-        bundle
-            .static_origins
-            .iter()
-            .map(|origin| {
-                LeanConnection::new(
-                    origin.dns.clone(),
-                    origin.tls.clone(),
-                    config.protocol.local_addrs.clone(),
-                    watchdog_counters.clone(),
-                    config.protocol.keep_alive,
-                    config.record_phase_timings,
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     let mut conns: HashMap<String, HyperConnection> = HashMap::new();
-    let mut slots: Vec<SlotValue> = vec![SlotValue::default(); bundle.vars.len()];
+    let mut slots: Vec<Option<String>> = vec![None; bundle.vars.len()];
     let mut scratch = BytesMut::with_capacity(1024);
-    let mut resp_hdrs_buf: Vec<(String, String)> = Vec::new();
-    let mut resp_body_buf: Vec<u8> = Vec::with_capacity(512);
     let mut iterations = 0u64;
     let mut req_id = 0u64;
 
     loop {
-        if stop_flag.get() {
+        if stop.is_cancelled() {
             break;
         }
         if let Some(q) = quota
@@ -969,13 +668,11 @@ async fn run_scenario_vu(
         }
         iterations += 1;
 
-        // Reset per-iteration variable slots while retaining String heap capacity.
-        for s in &mut slots {
-            s.unset();
-        }
+        // Clear per-iteration variable slots and pull fresh rows from mmap feeders.
+        slots.fill(None);
         let mut feeder_ok = true;
-        for (feeder, binding) in &bundle.feeders {
-            if !feeder.next_into_bound_slots(binding, &bundle.vars, &mut slots, &mut rng) {
+        for feeder in &bundle.feeders {
+            if !feeder.next_into_slots(&bundle.vars, &mut slots, &mut rng) {
                 feeder_ok = false;
                 break;
             }
@@ -989,112 +686,15 @@ async fn run_scenario_vu(
 
         let mut aborted = false;
         for compiled_step in &scenario.steps {
-            if stop_flag.get() {
+            if stop.is_cancelled() {
                 break;
             }
             req_id += 1;
 
-            // Fast Lean HTTP/1.1 path for pre-compiled static or direct wire-template steps
-            // (eliminates Url::parse, HeaderMap, HashMap origin lookup, and Hyper overhead).
-            if bundle.can_use_lean_http1
-                && let Some(origin_idx) = compiled_step.static_origin_idx
-                && (compiled_step.static_wire.is_some()
-                    || compiled_step.lean_wire_template.is_some())
-            {
-                let wire_slice: &[u8] = if let Some(ref w) = compiled_step.static_wire {
-                    w.as_ref()
-                } else {
-                    let segs = compiled_step.lean_wire_template.as_ref().unwrap();
-                    render_template_slots(segs, &slots, &mut rng, &mut scratch);
-                    &scratch
-                };
-                let lean_res = lean_conns[origin_idx]
-                    .execute_with_body(
-                        wire_slice,
-                        config.timeout,
-                        &clock,
-                        compiled_step.needs_headers,
-                        compiled_step.needs_body,
-                        &mut resp_hdrs_buf,
-                        &mut resp_body_buf,
-                    )
-                    .await;
-                match lean_res {
-                    Ok(resp) => {
-                        let elapsed_s = current_elapsed_secs.get();
-                        metrics.borrow_mut().record_success(
-                            resp.status_code,
-                            resp.raw_latency_ns,
-                            None,
-                            None,
-                            &resp.phases,
-                            resp.bytes_sent,
-                            resp.bytes_received,
-                            elapsed_s,
-                            config.record_phase_timings,
-                        );
-                        if !compiled_step.captures.is_empty()
-                            || !compiled_step.assertions.is_empty()
-                        {
-                            let parsed_json: Option<serde_json::Value> = if compiled_step.needs_json
-                            {
-                                serde_json::from_slice(&resp_body_buf).ok()
-                            } else {
-                                None
-                            };
-                            let view = ResponseView {
-                                status: resp.status_code,
-                                duration_ms: resp.raw_latency_ns as f64 / 1_000_000.0,
-                                headers: &resp_hdrs_buf,
-                                body: &resp_body_buf,
-                            };
-                            for cap in &compiled_step.captures {
-                                match cap.extract(&view, parsed_json.as_ref()) {
-                                    Some(val) => {
-                                        if cap.slot_id < slots.len() {
-                                            slots[cap.slot_id].assign(&val);
-                                        }
-                                    }
-                                    None => {
-                                        metrics.borrow_mut().assertion_failures += 1;
-                                        aborted = true;
-                                    }
-                                }
-                            }
-                            for assert_rule in &compiled_step.assertions {
-                                if !assert_rule.evaluate(&view, parsed_json.as_ref()) {
-                                    metrics.borrow_mut().assertion_failures += 1;
-                                    aborted = true;
-                                }
-                            }
-                            if aborted {
-                                break;
-                            }
-                        }
-                    }
-                    Err((kind, phases, elapsed_ns)) => {
-                        metrics
-                            .borrow_mut()
-                            .record_error(req_id, kind, elapsed_ns, &phases);
-                        aborted = true;
-                        break;
-                    }
-                }
-                if let Some(tt) = compiled_step.step.think_time
-                    && !tt.min.is_zero()
-                {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        _ = tokio::time::sleep(tt.min) => {}
-                    }
-                }
-                continue;
-            }
-
             // Render dynamic bytecode template OR use static step fields.
             let (method, url, headers, body) = match &compiled_step.step.compiled {
                 CompiledRequest::BytecodeTemplate(segs) => {
-                    render_template_slots(segs, &slots, &mut rng, &mut scratch);
+                    render_template(segs, &slots, &mut rng, &mut scratch);
                     match parse_rendered_request(&scratch) {
                         Ok(parts) => parts,
                         Err(_) => {
@@ -1182,9 +782,7 @@ async fn run_scenario_vu(
             };
 
             let mut hmap = HeaderMap::new();
-            if !config.protocol.http2
-                && let Some(host) = url.host_str()
-            {
+            if let Some(host) = url.host_str() {
                 let hval = match url.port() {
                     Some(p) => format!("{host}:{p}"),
                     None => host.to_string(),
@@ -1215,7 +813,8 @@ async fn run_scenario_vu(
 
             match res {
                 Ok((resp, resp_headers, resp_body)) => {
-                    let elapsed_s = current_elapsed_secs.get();
+                    let elapsed_s = (clock.delta_as_nanos(start_raw, resp.completed_raw)
+                        / 1_000_000_000) as usize;
                     metrics.borrow_mut().record_success(
                         resp.status_code,
                         resp.raw_latency_ns,
@@ -1229,12 +828,8 @@ async fn run_scenario_vu(
                     );
 
                     if need_body {
-                        let parsed_json: Option<serde_json::Value> = if compiled_step.needs_json
-                        {
-                            serde_json::from_slice(&resp_body).ok()
-                        } else {
-                            None
-                        };
+                        let parsed_json: Option<serde_json::Value> =
+                            serde_json::from_slice(&resp_body).ok();
                         let view = ResponseView {
                             status: resp.status_code,
                             duration_ms: resp.raw_latency_ns as f64 / 1_000_000.0,
@@ -1247,7 +842,7 @@ async fn run_scenario_vu(
                             match cap.extract(&view, parsed_json.as_ref()) {
                                 Some(val) => {
                                     if cap.slot_id < slots.len() {
-                                        slots[cap.slot_id].assign(&val);
+                                        slots[cap.slot_id] = Some(val);
                                     }
                                 }
                                 None => {

@@ -7,10 +7,9 @@ license.workspace = true
 description = "Thread-per-core HTTP/1.1, HTTP/2, HTTP/3, io_uring, scenario runner, capacity ramp, and TSC pacing engine for Celer"
 
 [features]
-default = ["io-uring", "http3", "lua"]
+default = ["io-uring", "http3"]
 io-uring = ["dep:io-uring"]
 http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
-lua = ["celer-scenarios/lua"]
 
 [dependencies]
 arc-swap.workspace = true
@@ -21,8 +20,6 @@ celer-metrics.workspace = true
 celer-scenarios.workspace = true
 chrono.workspace = true
 core_affinity.workspace = true
-flate2.workspace = true
-h2.workspace = true
 h3 = { workspace = true, optional = true }
 h3-quinn = { workspace = true, optional = true }
 hickory-resolver.workspace = true
@@ -32,7 +29,6 @@ httparse.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
-memchr.workspace = true
 quanta.workspace = true
 quinn = { workspace = true, optional = true }
 rand.workspace = true

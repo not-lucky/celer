@@ -123,7 +123,6 @@ pub fn parse_access_log<R: Read>(
             steps,
         }],
         replay_schedule: Some(ReplayPlan { speed, entry_count }),
-        lua_script: None,
     };
 
     Ok(ParsedReplay {

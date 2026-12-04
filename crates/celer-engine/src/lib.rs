@@ -1,11 +1,8 @@
 pub mod dns;
-#[cfg(target_os = "linux")]
-pub mod epoll_http1;
 pub mod http3_client;
 pub mod hyper_client;
 pub mod io_uring_backend;
 pub mod lean_http1;
-pub mod lua_exec;
 pub mod pacer;
 pub mod ramp;
 pub mod scenario_exec;
@@ -18,8 +15,8 @@ pub use ramp::{
 };
 
 use crate::dns::DnsCache;
-use crate::hyper_client::{BatchedH2Event, CachedH2Sender, HyperConnection, SharedH2Connection};
-use crate::lean_http1::{LazyTimeout, LeanConnection, LeanResponse};
+use crate::hyper_client::{HyperConnection, SharedH2Connection};
+use crate::lean_http1::{LeanConnection, LeanResponse};
 use crate::pacer::Pacer;
 use crate::tls::TlsContext;
 use crate::watchdog::{SaturationWatchdog, WatchdogCounters};
@@ -91,6 +88,7 @@ pub fn resolve_engine_mode(
         EngineMode::Auto => {
             if config.protocol.http2
                 || config.protocol.proxy.is_some()
+                || config.protocol.follow_redirects > 0
                 || !plan.is_static_fast_path_eligible()
             {
                 Ok(EngineMode::Hyper)
@@ -115,10 +113,6 @@ struct PreparedTarget {
     pipeline_depth: usize,
     dns: Arc<DnsCache>,
     tls: Option<TlsContext>,
-    #[cfg(feature = "http3")]
-    h3_client_cfg: Option<quinn::ClientConfig>,
-    #[cfg(feature = "http3")]
-    h3_server_name: String,
 }
 
 impl CelerEngine {
@@ -156,11 +150,6 @@ impl CelerEngine {
             .guardrails
             .validate_pre_flight(config, &target_urls)?;
 
-        // 1b. Route Lua 5.4 scripted runs directly to the isolated per-worker Lua executor.
-        if plan.lua_script.is_some() {
-            return lua_exec::run_lua_plan(config, plan, sink, control, cancel).await;
-        }
-
         // 2. Resolve concrete engine mode.
         let engine_used = resolve_engine_mode(config, plan)?;
 
@@ -183,32 +172,15 @@ impl CelerEngine {
             CelerError::InvalidConfig(format!("invalid HTTP method '{}': {e}", step.method))
         })?;
 
-        let needs_gzip_hdr = config.protocol.decompress
-            && !step
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
-        let wire_req = if needs_gzip_hdr {
-            let mut h = step.headers.clone();
-            h.push(("Accept-Encoding".to_string(), "gzip".to_string()));
-            celer_core::build_http1_wire_request(
+        let wire_req = match &step.compiled {
+            CompiledRequest::StaticWire(b) => b.clone(),
+            _ => celer_core::build_http1_wire_request(
                 &method,
                 &url,
-                &h,
+                &step.headers,
                 &step.body,
                 config.protocol.keep_alive,
-            )?
-        } else {
-            match &step.compiled {
-                CompiledRequest::StaticWire(b) => b.clone(),
-                _ => celer_core::build_http1_wire_request(
-                    &method,
-                    &url,
-                    &step.headers,
-                    &step.body,
-                    config.protocol.keep_alive,
-                )?,
-            }
+            )?,
         };
 
         let pipeline_depth = config.protocol.pipeline.max(1);
@@ -222,8 +194,7 @@ impl CelerEngine {
             wire_req.clone()
         };
 
-        let is_h2_or_h3 = config.protocol.http2 || engine_used == EngineMode::Http3;
-        let uri_str = if is_h2_or_h3 {
+        let uri_str = if config.protocol.http2 {
             url.as_str().to_string()
         } else {
             match url.query() {
@@ -242,7 +213,7 @@ impl CelerEngine {
         })?;
 
         let mut headers = HeaderMap::new();
-        if !is_h2_or_h3
+        if !config.protocol.http2
             && let Some(host) = url.host_str()
         {
             let host_val = match url.port() {
@@ -262,16 +233,10 @@ impl CelerEngine {
             }
         }
         if !config.protocol.keep_alive
-            && !is_h2_or_h3
+            && !config.protocol.http2
             && !headers.contains_key(http::header::CONNECTION)
         {
             headers.insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-        }
-        if config.protocol.decompress && !headers.contains_key(http::header::ACCEPT_ENCODING) {
-            headers.insert(
-                http::header::ACCEPT_ENCODING,
-                HeaderValue::from_static("gzip"),
-            );
         }
 
         let dns = DnsCache::new(&url, &config.dns, &config.guardrails).await?;
@@ -287,23 +252,6 @@ impl CelerEngine {
             None
         };
 
-        #[cfg(feature = "http3")]
-        let h3_client_cfg = if engine_used == EngineMode::Http3 {
-            Some(http3_client::quic::build_h3_client_config(&config.tls)?)
-        } else {
-            None
-        };
-        #[cfg(feature = "http3")]
-        let h3_server_name = config
-            .tls
-            .sni
-            .clone()
-            .or_else(|| url.host_str().map(str::to_string))
-            .unwrap_or_else(|| "localhost".to_string())
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-
         let target = Arc::new(PreparedTarget {
             base_url: url.clone(),
             method,
@@ -315,10 +263,6 @@ impl CelerEngine {
             pipeline_depth,
             dns,
             tls,
-            #[cfg(feature = "http3")]
-            h3_client_cfg,
-            #[cfg(feature = "http3")]
-            h3_server_name,
         });
 
         // 4. Determine worker thread count & physical CPU core affinities.
@@ -352,30 +296,13 @@ impl CelerEngine {
         let mut handles = Vec::with_capacity(worker_count);
         let mut snap_consumers: Vec<SnapshotConsumer> = Vec::with_capacity(worker_count);
 
-        #[cfg(target_os = "linux")]
-        let epoll_addrs = if engine_used == EngineMode::LeanHttp1
-            && target.tls.is_none()
-            && sample_tx.is_none()
-            && config.protocol.follow_redirects == 0
-            && config.worker_model != WorkerModel::IoUring
-            && matches!(
-                config.load_model,
-                LoadModel::ClosedLoop { think_time, .. }
-                    if think_time.is_none_or(|tt| tt.min.is_zero())
-            )
-        {
-            target.dns.cached_addrs()
-        } else {
-            None
-        };
-
         for worker_idx in 0..worker_count {
-            let core_id = if config.worker_model == WorkerModel::ThreadPerCore && core_ids.len() > 2
-            {
-                Some(core_ids[worker_idx % core_ids.len()])
-            } else {
-                None
-            };
+            let core_id =
+                if config.worker_model == WorkerModel::ThreadPerCore && !core_ids.is_empty() {
+                    Some(core_ids[worker_idx % core_ids.len()])
+                } else {
+                    None
+                };
             let cfg = config.clone();
             let tgt = target.clone();
             let ctrl = control.clone();
@@ -386,60 +313,6 @@ impl CelerEngine {
             let stx = sample_tx.clone();
             let g_err = guardrail_err.clone();
 
-            #[cfg(target_os = "linux")]
-            if let Some(ref addrs) = epoll_addrs
-                && let LoadModel::ClosedLoop { concurrency, .. } = cfg.load_model
-            {
-                let base_vus = concurrency / worker_count;
-                let rem_vus = concurrency % worker_count;
-                let local_vus = if worker_idx < rem_vus {
-                    base_vus + 1
-                } else {
-                    base_vus
-                }
-                .max(1);
-                let worker_quota = cfg.max_requests.map(|total| {
-                    let b = total / worker_count as u64;
-                    let r = total % worker_count as u64;
-                    if (worker_idx as u64) < r { b + 1 } else { b }
-                });
-                let epoll_cfg = epoll_http1::EpollHttp1Config {
-                    worker_idx,
-                    local_vus,
-                    worker_quota,
-                    addrs: addrs.clone(),
-                    local_addrs: cfg.protocol.local_addrs.clone(),
-                    wire_reqs: vec![tgt.wire_req.clone()],
-                    pipelined_wire: tgt.pipelined_wire.clone(),
-                    pipeline_depth: tgt.pipeline_depth,
-                    keep_alive: cfg.protocol.keep_alive,
-                    decompress: cfg.protocol.decompress,
-                    record_phase_timings: cfg.record_phase_timings,
-                    timeout: cfg.timeout,
-                    warmup: cfg.warmup,
-                    duration: cfg.duration.filter(|d| !d.is_zero()),
-                    drain_timeout: cfg.drain_timeout,
-                };
-                let handle = std::thread::Builder::new()
-                    .name(format!("celer-ep{worker_idx}"))
-                    .spawn(move || {
-                        if let Some(cid) = core_id {
-                            let _ = core_affinity::set_for_current(cid);
-                        }
-                        epoll_http1::run_epoll_http1_worker(
-                            epoll_cfg,
-                            wd_counters,
-                            tok,
-                            Some(snap_tx),
-                        )
-                    })
-                    .map_err(|e| {
-                        CelerError::RuntimeFailure(format!("failed to spawn worker thread: {e}"))
-                    })?;
-                handles.push(handle);
-                continue;
-            }
-
             let handle = std::thread::Builder::new()
                 .name(format!("celer-w{worker_idx}"))
                 .spawn(move || {
@@ -448,7 +321,6 @@ impl CelerEngine {
                     }
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
-                        .max_io_events_per_tick(4096)
                         .build()
                         .expect("failed to build per-core current_thread runtime");
                     let local = LocalSet::new();
@@ -491,7 +363,6 @@ impl CelerEngine {
         poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut cum_requests = 0u64;
         let mut cum_errors = 0u64;
-        let mut last_snap_raw = run_start_raw;
 
         let worker_metrics: Vec<WorkerMetrics> = loop {
             tokio::select! {
@@ -518,23 +389,17 @@ impl CelerEngine {
                         }
                     }
                     if got_any {
-                        let now_raw = run_clock.raw();
-                        let dt_secs = (run_clock.delta_as_nanos(last_snap_raw, now_raw) as f64
-                            / 1_000_000_000.0)
-                            .max(1e-3);
-                        last_snap_raw = now_raw;
-                        let elapsed = run_clock.delta_as_nanos(run_start_raw, now_raw) as f64 / 1_000_000_000.0;
+                        let elapsed = run_clock.delta_as_nanos(run_start_raw, run_clock.raw()) as f64 / 1_000_000_000.0;
                         let live = LiveSnapshot {
                             elapsed_secs: elapsed,
                             total_requests: cum_requests,
-                            interval_rps: interval_reqs as f64 / dt_secs,
+                            interval_rps: interval_reqs as f64 / 0.1,
                             error_count: cum_errors,
                             p50_ms: max_p50 as f64 / 1_000_000.0,
                             p95_ms: max_p95 as f64 / 1_000_000.0,
                             p99_ms: max_p99 as f64 / 1_000_000.0,
                             active_connections: active_conns,
-                            generator_saturated: watchdog_counters.fd_exhaustion.load(std::sync::atomic::Ordering::Relaxed) > 0
-                                || watchdog_counters.port_exhaustion.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                            generator_saturated: false,
                             ..Default::default()
                         };
                         sink.on_snapshot(&live);
@@ -557,9 +422,7 @@ impl CelerEngine {
         let measured_secs = (total_elapsed_secs - config.warmup.as_secs_f64()).max(1e-6);
         let finished_at = Utc::now();
 
-        let protocol_label = if engine_used == EngineMode::Http3 {
-            "HTTP/3".to_string()
-        } else if config.protocol.http2 {
+        let protocol_label = if config.protocol.http2 {
             "HTTP/2".to_string()
         } else {
             "HTTP/1.1".to_string()
@@ -821,15 +684,6 @@ async fn run_worker(
 
     // Dispatch cancellation token fires when duration expires or external Ctrl-C arrives.
     let dispatch_stop = CancellationToken::new();
-    let stop_flag = Rc::new(std::cell::Cell::new(false));
-    {
-        let sf = stop_flag.clone();
-        let ds = dispatch_stop.clone();
-        tokio::task::spawn_local(async move {
-            ds.cancelled().await;
-            sf.set(true);
-        });
-    }
     let stop_for_ext = dispatch_stop.clone();
     let ext_clone = external_cancel.clone();
     tokio::task::spawn_local(async move {
@@ -840,24 +694,21 @@ async fn run_worker(
     // Handle warmup phase boundary cleanly.
     let warmup_active = Rc::new(std::cell::Cell::new(!config.warmup.is_zero()));
     let measure_start_raw = Rc::new(std::cell::Cell::new(clock.raw()));
-    let current_elapsed_secs = Rc::new(std::cell::Cell::new(0usize));
 
     // Spawn 100ms off-hot-path SPSC snapshot publisher for TUI/Prometheus.
     let snap_handle = {
         let m_snap = metrics.clone();
         let ms_snap = measure_start_raw.clone();
-        let es_snap = current_elapsed_secs.clone();
         let clk_snap = clock.clone();
         let stop_snap = dispatch_stop.clone();
         tokio::task::spawn_local(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            let mut ticker = tokio::time::interval(Duration::from_millis(100));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = stop_snap.cancelled() => break,
                     _ = ticker.tick() => {
                         let elapsed_ns = clk_snap.delta_as_nanos(ms_snap.get(), clk_snap.raw());
-                        es_snap.set((elapsed_ns / 1_000_000_000) as usize);
                         m_snap.borrow_mut().publish_snapshot(&mut snap_tx, elapsed_ns, 1);
                     }
                 }
@@ -869,7 +720,6 @@ async fn run_worker(
         let m_clone = metrics.clone();
         let wa_clone = warmup_active.clone();
         let ms_clone = measure_start_raw.clone();
-        let es_clone = current_elapsed_secs.clone();
         let clk = clock.clone();
         let warmup_dur = config.warmup;
         let stop_tok = dispatch_stop.clone();
@@ -880,7 +730,6 @@ async fn run_worker(
             }
             m_clone.borrow_mut().reset();
             ms_clone.set(clk.raw());
-            es_clone.set(0);
             wa_clone.set(false);
         }))
     } else {
@@ -915,7 +764,6 @@ async fn run_worker(
             }
             .max(1);
 
-            let shared_cfg = Rc::new(config.clone());
             let mut vu_handles = Vec::with_capacity(local_vus);
             for vu_idx in 0..local_vus {
                 let vu_quota = worker_quota.map(|q| {
@@ -926,9 +774,7 @@ async fn run_worker(
                 let m = metrics.clone();
                 let wa = warmup_active.clone();
                 let ms = measure_start_raw.clone();
-                let es = current_elapsed_secs.clone();
-                let sf = stop_flag.clone();
-                let cfg = shared_cfg.clone();
+                let cfg = config.clone();
                 let tgt = target.clone();
                 let clk = clock.clone();
                 let stop = dispatch_stop.clone();
@@ -946,12 +792,10 @@ async fn run_worker(
                         tgt,
                         clk,
                         stop,
-                        sf,
                         wd,
                         m,
                         wa,
                         ms,
-                        es,
                         stx,
                         g_err,
                     )
@@ -1026,15 +870,12 @@ async fn run_worker(
                     .unwrap_or(1)
                     .max(1);
                 let local_vus = (peak_vus / worker_count).max(1);
-                let shared_cfg = Rc::new(config.clone());
                 let mut vu_handles = Vec::with_capacity(local_vus);
                 for _ in 0..local_vus {
                     let m = metrics.clone();
                     let wa = warmup_active.clone();
                     let ms = measure_start_raw.clone();
-                    let es = current_elapsed_secs.clone();
-                    let sf = stop_flag.clone();
-                    let cfg = shared_cfg.clone();
+                    let cfg = config.clone();
                     let tgt = target.clone();
                     let clk = clock.clone();
                     let stop = dispatch_stop.clone();
@@ -1050,12 +891,10 @@ async fn run_worker(
                             tgt,
                             clk,
                             stop,
-                            sf,
                             wd,
                             m,
                             wa,
                             ms,
-                            es,
                             stx,
                             g_err,
                         )
@@ -1110,22 +949,20 @@ async fn run_closed_loop_vu(
     engine_used: EngineMode,
     quota: Option<u64>,
     think_time: Option<celer_core::ThinkTime>,
-    config: Rc<RunConfig>,
+    config: RunConfig,
     target: Arc<PreparedTarget>,
     clock: Clock,
     stop: CancellationToken,
-    stop_flag: Rc<std::cell::Cell<bool>>,
     watchdog_counters: Arc<WatchdogCounters>,
     metrics: Rc<RefCell<WorkerMetrics>>,
     warmup_active: Rc<std::cell::Cell<bool>>,
     measure_start_raw: Rc<std::cell::Cell<u64>>,
-    current_elapsed_secs: Rc<std::cell::Cell<usize>>,
     sample_tx: Option<tokio::sync::mpsc::UnboundedSender<RequestSample>>,
     guardrail_err: Arc<Mutex<Option<String>>>,
 ) {
     let mut sent = 0u64;
     let pipeline = target.pipeline_depth;
-    let mut pipe_out: Vec<Option<LeanResponse>> = if pipeline > 1 { vec![None; pipeline] } else { Vec::new() };
+    let mut pipe_out: Vec<Option<LeanResponse>> = vec![None; pipeline];
 
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     if config.worker_model == WorkerModel::IoUring
@@ -1135,19 +972,8 @@ async fn run_closed_loop_vu(
         && let Ok(mut ring_conn) = io_uring_backend::linux::IoUringConnection::new()
     {
         if let Ok((addr, _)) = target.dns.resolve(&clock).await {
-            let dur_ns = config
-                .duration
-                .filter(|d| !d.is_zero())
-                .map(|d| (d + config.warmup).as_nanos() as u64);
-            let loop_start_raw = clock.raw();
             loop {
-                if stop_flag.get() {
-                    break;
-                }
-                if let Some(limit_ns) = dur_ns
-                    && clock.delta_as_nanos(loop_start_raw, clock.raw()) >= limit_ns
-                {
-                    stop_flag.set(true);
+                if stop.is_cancelled() {
                     break;
                 }
                 if let Some(q) = quota
@@ -1184,10 +1010,6 @@ async fn run_closed_loop_vu(
                         }
                     }
                 }
-                // Yield periodically so LocalSet timers, snapshots, and sibling VUs never starve.
-                if (sent & 63) == 0 {
-                    tokio::task::yield_now().await;
-                }
             }
             return;
         }
@@ -1199,21 +1021,13 @@ async fn run_closed_loop_vu(
                 target.dns.clone(),
                 target.tls.clone(),
                 config.protocol.local_addrs.clone(),
-                watchdog_counters.clone(),
+                watchdog_counters,
                 config.protocol.keep_alive,
                 config.record_phase_timings,
             );
-            let follow_redirects = config.protocol.follow_redirects;
-            if follow_redirects > 0 {
-                conn.set_capture_redirect(true);
-            }
-            if config.protocol.decompress {
-                conn.set_decompress(true);
-            }
-            let mut redir_wire_cache: Vec<CachedRedirectHop> = Vec::new();
 
             loop {
-                if stop_flag.get() {
+                if stop.is_cancelled() {
                     break;
                 }
                 if let Some(q) = quota
@@ -1279,26 +1093,13 @@ async fn run_closed_loop_vu(
                     }
                 }
 
-                let lean_outcome = if follow_redirects > 0 {
-                    execute_lean_with_redirects(
-                        &mut conn,
-                        &target,
-                        &config,
-                        &watchdog_counters,
-                        &clock,
-                        &mut redir_wire_cache,
-                    )
-                    .await
-                } else {
-                    conn.execute(&target.wire_req, config.timeout, &clock)
-                        .await
-                        .map_err(RedirectExecError::Transport)
-                };
-                match lean_outcome {
+                match conn.execute(&target.wire_req, config.timeout, &clock).await {
                     Ok(resp) => {
                         sent += 1;
                         if !warmup_active.get() {
-                            let elapsed_s = current_elapsed_secs.get();
+                            let completed_ns =
+                                clock.delta_as_nanos(measure_start_raw.get(), resp.completed_raw);
+                            let elapsed_s = (completed_ns / 1_000_000_000) as usize;
                             metrics.borrow_mut().record_success(
                                 resp.status_code,
                                 resp.raw_latency_ns,
@@ -1311,8 +1112,6 @@ async fn run_closed_loop_vu(
                                 config.record_phase_timings,
                             );
                             if let Some(ref tx) = sample_tx {
-                                let completed_ns = clock
-                                    .delta_as_nanos(measure_start_raw.get(), resp.completed_raw);
                                 let _ = tx.send(RequestSample {
                                     request_id: sent,
                                     step_name: None,
@@ -1331,14 +1130,7 @@ async fn run_closed_loop_vu(
                             }
                         }
                     }
-                    Err(RedirectExecError::GuardrailViolation(msg)) => {
-                        if let Ok(mut g) = guardrail_err.lock() {
-                            *g = Some(format!("redirect blocked: {msg}"));
-                        }
-                        stop.cancel();
-                        break;
-                    }
-                    Err(RedirectExecError::Transport((kind, phases, elapsed_ns))) => {
+                    Err((kind, phases, elapsed_ns)) => {
                         sent += 1;
                         if !warmup_active.get() {
                             metrics
@@ -1368,95 +1160,8 @@ async fn run_closed_loop_vu(
                 watchdog_counters,
                 config.record_phase_timings,
             ));
-
-            // Fast single-task batched multiplexer when no per-request think_time is configured.
-            if think_time.is_none_or(|tt| tt.min.is_zero()) {
-                conn.run_batched_closed_loop(
-                    h2_streams,
-                    quota,
-                    &target.method,
-                    &target.uri,
-                    &target.headers,
-                    &target.body,
-                    config.timeout,
-                    &clock,
-                    &stop,
-                    |evt| match evt {
-                        BatchedH2Event::Ok {
-                            req_id,
-                            resp,
-                            redirect_location,
-                        } => {
-                            if let Some(loc) = redirect_location
-                                && let Ok(next_url) = target.base_url.join(&loc)
-                                && let Err(CelerError::GuardrailViolation(msg)) =
-                                    config.guardrails.validate_url(&next_url)
-                            {
-                                if let Ok(mut g) = guardrail_err.lock() {
-                                    *g = Some(format!("redirect blocked: {msg}"));
-                                }
-                                stop.cancel();
-                                return false;
-                            }
-                            if !warmup_active.get() {
-                                let elapsed_s = current_elapsed_secs.get();
-                                metrics.borrow_mut().record_success(
-                                    resp.status_code,
-                                    resp.raw_latency_ns,
-                                    None,
-                                    None,
-                                    &resp.phases,
-                                    resp.bytes_sent,
-                                    resp.bytes_received,
-                                    elapsed_s,
-                                    config.record_phase_timings,
-                                );
-                                if let Some(ref tx) = sample_tx {
-                                    let completed_ns = clock.delta_as_nanos(
-                                        measure_start_raw.get(),
-                                        resp.completed_raw,
-                                    );
-                                    let _ = tx.send(RequestSample {
-                                        request_id: req_id,
-                                        step_name: None,
-                                        scheduled_at_ns: completed_ns
-                                            .saturating_sub(resp.raw_latency_ns),
-                                        sent_at_ns: completed_ns
-                                            .saturating_sub(resp.raw_latency_ns),
-                                        completed_at_ns: completed_ns,
-                                        phases: resp.phases,
-                                        status_code: Some(resp.status_code),
-                                        bytes_sent: resp.bytes_sent,
-                                        bytes_received: resp.bytes_received,
-                                        error: None,
-                                        assertions_passed: true,
-                                        failed_assertions: Vec::new(),
-                                    });
-                                }
-                            }
-                            true
-                        }
-                        BatchedH2Event::Err {
-                            req_id,
-                            kind,
-                            phases,
-                            elapsed_ns,
-                        } => {
-                            if !warmup_active.get() {
-                                metrics
-                                    .borrow_mut()
-                                    .record_error(req_id, kind, elapsed_ns, &phases);
-                            }
-                            true
-                        }
-                    },
-                )
-                .await;
-                return;
-            }
-
             let shared_sent = Rc::new(std::cell::Cell::new(0u64));
-            let cfg_rc = config;
+            let cfg_rc = Rc::new(config);
             let mut stream_handles = Vec::with_capacity(h2_streams);
 
             for _ in 0..h2_streams {
@@ -1473,8 +1178,6 @@ async fn run_closed_loop_vu(
                 let g_err = guardrail_err.clone();
 
                 stream_handles.push(tokio::task::spawn_local(async move {
-                    let mut cached_sender: Option<CachedH2Sender> = None;
-                    let mut timer = LazyTimeout::new();
                     loop {
                         if stop_tok.is_cancelled() {
                             break;
@@ -1493,9 +1196,7 @@ async fn run_closed_loop_vu(
                         };
 
                         match conn
-                            .execute_cached(
-                                &mut cached_sender,
-                                &mut timer,
+                            .execute(
                                 &tgt.method,
                                 &tgt.uri,
                                 &tgt.headers,
@@ -1576,19 +1277,17 @@ async fn run_closed_loop_vu(
                 let _ = h.await;
             }
         }
-        #[cfg(feature = "http3")]
-        EngineMode::Http3 => {
-            let Some(h3_cfg) = target.h3_client_cfg.clone() else {
-                return;
-            };
-            let mut conn = http3_client::quic::H3Connection::new(
+        _ => {
+            let mut conn = HyperConnection::new(
                 target.dns.clone(),
-                target.h3_server_name.clone(),
-                h3_cfg,
-                config.protocol.keep_alive,
+                target.tls.clone(),
+                config.protocol.clone(),
+                config.protocol.local_addrs.clone(),
+                watchdog_counters,
+                config.record_phase_timings,
             );
             loop {
-                if stop_flag.get() {
+                if stop.is_cancelled() {
                     break;
                 }
                 if let Some(q) = quota
@@ -1609,82 +1308,21 @@ async fn run_closed_loop_vu(
                 {
                     Ok(resp) => {
                         sent += 1;
-                        if !warmup_active.get() {
-                            let elapsed_s = current_elapsed_secs.get();
-                            metrics.borrow_mut().record_success(
-                                resp.status_code,
-                                resp.raw_latency_ns,
-                                None,
-                                None,
-                                &resp.phases,
-                                resp.bytes_sent,
-                                resp.bytes_received,
-                                elapsed_s,
-                                config.record_phase_timings,
-                            );
+                        if let Some(loc) = conn.take_redirect_location()
+                            && let Ok(next_url) = target.base_url.join(&loc)
+                            && let Err(CelerError::GuardrailViolation(msg)) =
+                                config.guardrails.validate_url(&next_url)
+                        {
+                            if let Ok(mut g) = guardrail_err.lock() {
+                                *g = Some(format!("redirect blocked: {msg}"));
+                            }
+                            stop.cancel();
+                            break;
                         }
-                    }
-                    Err((kind, phases, lat_ns)) => {
-                        sent += 1;
                         if !warmup_active.get() {
-                            metrics.borrow_mut().record_error(sent, kind, lat_ns, &phases);
-                        }
-                    }
-                }
-                if let Some(tt) = think_time
-                    && !tt.min.is_zero()
-                {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        _ = tokio::time::sleep(tt.min) => {}
-                    }
-                }
-            }
-        }
-        _ => {
-            let mut conn = HyperConnection::new(
-                target.dns.clone(),
-                target.tls.clone(),
-                config.protocol.clone(),
-                config.protocol.local_addrs.clone(),
-                watchdog_counters.clone(),
-                config.record_phase_timings,
-            );
-            loop {
-                if stop_flag.get() {
-                    break;
-                }
-                if let Some(q) = quota
-                    && sent >= q
-                {
-                    break;
-                }
-                let exec_res = if config.protocol.follow_redirects > 0 {
-                    execute_hyper_with_redirects(
-                        &mut conn,
-                        &target,
-                        &config,
-                        &watchdog_counters,
-                        &clock,
-                    )
-                    .await
-                } else {
-                    conn.execute(
-                        &target.method,
-                        &target.uri,
-                        &target.headers,
-                        &target.body,
-                        config.timeout,
-                        &clock,
-                    )
-                    .await
-                    .map_err(RedirectExecError::Transport)
-                };
-                match exec_res {
-                    Ok(resp) => {
-                        sent += 1;
-                        if !warmup_active.get() {
-                            let elapsed_s = current_elapsed_secs.get();
+                            let completed_ns =
+                                clock.delta_as_nanos(measure_start_raw.get(), resp.completed_raw);
+                            let elapsed_s = (completed_ns / 1_000_000_000) as usize;
                             metrics.borrow_mut().record_success(
                                 resp.status_code,
                                 resp.raw_latency_ns,
@@ -1697,8 +1335,6 @@ async fn run_closed_loop_vu(
                                 config.record_phase_timings,
                             );
                             if let Some(ref tx) = sample_tx {
-                                let completed_ns = clock
-                                    .delta_as_nanos(measure_start_raw.get(), resp.completed_raw);
                                 let _ = tx.send(RequestSample {
                                     request_id: sent,
                                     step_name: None,
@@ -1717,14 +1353,7 @@ async fn run_closed_loop_vu(
                             }
                         }
                     }
-                    Err(RedirectExecError::GuardrailViolation(msg)) => {
-                        if let Ok(mut g) = guardrail_err.lock() {
-                            *g = Some(format!("redirect blocked: {msg}"));
-                        }
-                        stop.cancel();
-                        break;
-                    }
-                    Err(RedirectExecError::Transport((kind, phases, elapsed_ns))) => {
+                    Err((kind, phases, elapsed_ns)) => {
                         sent += 1;
                         if !warmup_active.get() {
                             metrics
@@ -1751,6 +1380,7 @@ async fn run_closed_loop_vu(
 struct OpenLoopJob {
     req_id: u64,
     scheduled_at_ns: u64,
+    expected_interval_ns: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1855,54 +1485,30 @@ async fn run_open_loop_worker(
 
                 let handle = tokio::task::spawn_local(async move {
                     let mut lean_conn = if engine_used == EngineMode::LeanHttp1 {
-                        {
-                            let mut c = LeanConnection::new(
+                        Some(LeanConnection::new(
                             tgt.dns.clone(),
                             tgt.tls.clone(),
                             cfg.protocol.local_addrs.clone(),
                             wd.clone(),
                             cfg.protocol.keep_alive,
                             cfg.record_phase_timings,
-                        );
-                            if cfg.protocol.decompress {
-                                c.set_decompress(true);
-                            }
-                            Some(c)
-                        }
-                    } else {
-                        None
-                    };
-                    let mut cached_h2: Option<CachedH2Sender> = None;
-                    let mut h2_timer = LazyTimeout::new();
-                    let wd_redir = wd.clone();
-                    #[cfg(feature = "http3")]
-                    let mut h3_conn = if engine_used == EngineMode::Http3 {
-                        tgt.h3_client_cfg.clone().map(|h3_cfg| {
-                            http3_client::quic::H3Connection::new(
-                                tgt.dns.clone(),
-                                tgt.h3_server_name.clone(),
-                                h3_cfg,
-                                cfg.protocol.keep_alive,
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    let mut hyper_conn = if engine_used != EngineMode::LeanHttp1
-                        && engine_used != EngineMode::Http3
-                        && h2_conn.is_none()
-                    {
-                        Some(HyperConnection::new(
-                            tgt.dns.clone(),
-                            tgt.tls.clone(),
-                            cfg.protocol.clone(),
-                            cfg.protocol.local_addrs.clone(),
-                            wd,
-                            cfg.record_phase_timings,
                         ))
                     } else {
                         None
                     };
+                    let mut hyper_conn =
+                        if engine_used != EngineMode::LeanHttp1 && h2_conn.is_none() {
+                            Some(HyperConnection::new(
+                                tgt.dns.clone(),
+                                tgt.tls.clone(),
+                                cfg.protocol.clone(),
+                                cfg.protocol.local_addrs.clone(),
+                                wd,
+                                cfg.record_phase_timings,
+                            ))
+                        } else {
+                            None
+                        };
 
                     while let Some(job) = rx.recv().await {
                         let sent_raw = clk.raw();
@@ -1912,9 +1518,7 @@ async fn run_open_loop_worker(
                             conn.execute(&tgt.wire_req, cfg.timeout, &clk).await
                         } else if let Some(ref conn) = h2_conn {
                             match conn
-                                .execute_cached(
-                                    &mut cached_h2,
-                                    &mut h2_timer,
+                                .execute(
                                     &tgt.method,
                                     &tgt.uri,
                                     &tgt.headers,
@@ -1939,51 +1543,10 @@ async fn run_open_loop_worker(
                                 }
                                 Err(e) => Err(e),
                             }
-                        } else if cfg!(feature = "http3") && engine_used == EngineMode::Http3 {
-                            #[cfg(feature = "http3")]
-                            {
-                                if let Some(ref mut conn) = h3_conn {
-                                    conn.execute(
-                                        &tgt.method,
-                                        &tgt.uri,
-                                        &tgt.headers,
-                                        &tgt.body,
-                                        cfg.timeout,
-                                        &clk,
-                                    )
-                                    .await
-                                } else {
-                                    Err((TransportErrorKind::ProtocolError, PhaseTimings::default(), 0))
-                                }
-                            }
-                            #[cfg(not(feature = "http3"))]
-                            {
-                                Err((TransportErrorKind::ProtocolError, PhaseTimings::default(), 0))
-                            }
                         } else {
                             let conn = hyper_conn.as_mut().unwrap();
-                            if cfg.protocol.follow_redirects > 0 {
-                                match execute_hyper_with_redirects(
-                                    conn, &tgt, &cfg, &wd_redir, &clk,
-                                )
-                                .await
-                                {
-                                    Ok(r) => Ok(r),
-                                    Err(RedirectExecError::GuardrailViolation(msg)) => {
-                                        if let Ok(mut g) = g_err.lock() {
-                                            *g = Some(format!("redirect blocked: {msg}"));
-                                        }
-                                        stop_tok.cancel();
-                                        Err((
-                                            TransportErrorKind::ProtocolError,
-                                            PhaseTimings::default(),
-                                            0,
-                                        ))
-                                    }
-                                    Err(RedirectExecError::Transport(e)) => Err(e),
-                                }
-                            } else {
-                                conn.execute(
+                            let r = conn
+                                .execute(
                                     &tgt.method,
                                     &tgt.uri,
                                     &tgt.headers,
@@ -1991,8 +1554,18 @@ async fn run_open_loop_worker(
                                     cfg.timeout,
                                     &clk,
                                 )
-                                .await
+                                .await;
+                            if let Some(loc) = conn.take_redirect_location()
+                                && let Ok(next_url) = tgt.base_url.join(&loc)
+                                && let Err(CelerError::GuardrailViolation(msg)) =
+                                    cfg.guardrails.validate_url(&next_url)
+                            {
+                                if let Ok(mut g) = g_err.lock() {
+                                    *g = Some(format!("redirect blocked: {msg}"));
+                                }
+                                stop_tok.cancel();
                             }
+                            r
                         };
 
                         if !wa.get() {
@@ -2001,11 +1574,6 @@ async fn run_open_loop_worker(
                                     let completed_at_ns =
                                         clk.delta_as_nanos(ms.get(), resp.completed_raw);
                                     let elapsed_s = (completed_at_ns / 1_000_000_000) as usize;
-                                    // In open-loop mode, `raw_latency_ns + queue_delay_ns` is
-                                    // already the exact true response time (wait + service) for
-                                    // every scheduled arrival; do NOT also pass `expected_interval_ns`
-                                    // to `record_correct` (which is for closed-loop backfill and
-                                    // would double-count queued requests by thousands of iterations).
                                     let co_latency_ns = if cfg.co_correction {
                                         let queue_delay_ns =
                                             sent_at_ns.saturating_sub(job.scheduled_at_ns);
@@ -2013,7 +1581,11 @@ async fn run_open_loop_worker(
                                     } else {
                                         None
                                     };
-                                    let expected = None;
+                                    let expected = if cfg.co_correction {
+                                        Some(job.expected_interval_ns)
+                                    } else {
+                                        None
+                                    };
                                     m.borrow_mut().record_success(
                                         resp.status_code,
                                         resp.raw_latency_ns,
@@ -2082,6 +1654,7 @@ async fn run_open_loop_worker(
         let _ = worker_txs[slot].try_send(OpenLoopJob {
             req_id: dispatched,
             scheduled_at_ns: tick.scheduled_at_ns,
+            expected_interval_ns: tick.expected_interval_ns,
         });
     }
 
@@ -2154,437 +1727,4 @@ async fn drain_handles(
             }
         }
     }
-}
-
-enum RedirectExecError {
-    GuardrailViolation(String),
-    Transport((TransportErrorKind, PhaseTimings, u64)),
-}
-
-#[inline]
-fn same_origin(a: &url::Url, b: &url::Url) -> bool {
-    a.scheme().eq_ignore_ascii_case(b.scheme())
-        && a.host_str()
-            .zip(b.host_str())
-            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
-fn url_to_request_uri(url: &url::Url, http2: bool) -> Option<Uri> {
-    if http2 {
-        url.as_str().parse().ok()
-    } else {
-        match url.query() {
-            Some(q) => format!("{}?{q}", url.path()).parse().ok(),
-            None => {
-                if url.path().is_empty() {
-                    "/".parse().ok()
-                } else {
-                    url.path().parse().ok()
-                }
-            }
-        }
-    }
-}
-
-/// Executes a request on `conn` and follows up to `config.protocol.follow_redirects` HTTP
-/// redirect hops (301/302/303/307/308), re-validating guardrails on every `Location` and
-/// reusing the existing keep-alive connection for same-origin redirects.
-async fn execute_hyper_with_redirects(
-    conn: &mut HyperConnection,
-    target: &PreparedTarget,
-    config: &RunConfig,
-    watchdog_counters: &Arc<WatchdogCounters>,
-    clock: &Clock,
-) -> Result<LeanResponse, RedirectExecError> {
-    let chain_start_raw = clock.raw();
-    let max_hops = config.protocol.follow_redirects;
-    let mut resp = conn
-        .execute(
-            &target.method,
-            &target.uri,
-            &target.headers,
-            &target.body,
-            config.timeout,
-            clock,
-        )
-        .await
-        .map_err(RedirectExecError::Transport)?;
-
-    let mut current_url = target.base_url.clone();
-    let mut current_method = target.method.clone();
-    let mut current_body = target.body.clone();
-    let mut total_sent = resp.bytes_sent;
-    let mut total_recv = resp.bytes_received;
-    let first_phases = resp.phases;
-    let mut cross_origin_conn: Option<(url::Url, HyperConnection)> = None;
-
-    for _hop in 0..max_hops {
-        let loc_opt = if let Some((_, ref mut xconn)) = cross_origin_conn {
-            xconn.take_redirect_location()
-        } else {
-            conn.take_redirect_location()
-        };
-        let Some(loc) = loc_opt else {
-            break;
-        };
-        let Ok(next_url) = current_url.join(&loc) else {
-            break;
-        };
-        if let Err(CelerError::GuardrailViolation(msg)) = config.guardrails.validate_url(&next_url) {
-            return Err(RedirectExecError::GuardrailViolation(msg));
-        }
-
-        // RFC 9110: 301/302/303 switch non-GET/HEAD methods to GET with empty body; 307/308 preserve.
-        if matches!(resp.status_code, 301..=303)
-            && current_method != Method::GET
-            && current_method != Method::HEAD
-        {
-            current_method = Method::GET;
-            current_body = Bytes::new();
-        }
-
-        let Some(next_uri) = url_to_request_uri(&next_url, config.protocol.http2) else {
-            break;
-        };
-
-        let hop_res = if same_origin(&next_url, &target.base_url) {
-            cross_origin_conn = None;
-            conn.execute(
-                &current_method,
-                &next_uri,
-                &target.headers,
-                &current_body,
-                config.timeout,
-                clock,
-            )
-            .await
-        } else {
-            let need_new = cross_origin_conn
-                .as_ref()
-                .is_none_or(|(orig, _)| !same_origin(orig, &next_url));
-            if need_new {
-                let dns = DnsCache::new(&next_url, &config.dns, &config.guardrails)
-                    .await
-                    .map_err(|_| {
-                        let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
-                        RedirectExecError::Transport((
-                            TransportErrorKind::DnsError,
-                            first_phases,
-                            elapsed,
-                        ))
-                    })?;
-                let tls = if next_url.scheme().eq_ignore_ascii_case("https") {
-                    let alpn = if config.protocol.http2 {
-                        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-                    } else {
-                        vec![b"http/1.1".to_vec()]
-                    };
-                    Some(TlsContext::build(&next_url, &config.tls, alpn).map_err(|_| {
-                        let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
-                        RedirectExecError::Transport((
-                            TransportErrorKind::TlsError,
-                            first_phases,
-                            elapsed,
-                        ))
-                    })?)
-                } else {
-                    None
-                };
-                let xconn = HyperConnection::new(
-                    dns,
-                    tls,
-                    config.protocol.clone(),
-                    config.protocol.local_addrs.clone(),
-                    watchdog_counters.clone(),
-                    config.record_phase_timings,
-                );
-                cross_origin_conn = Some((next_url.clone(), xconn));
-            }
-            let mut hop_headers = target.headers.clone();
-            if !config.protocol.http2
-                && let Some(host) = next_url.host_str()
-            {
-                let hval = match next_url.port() {
-                    Some(p) => format!("{host}:{p}"),
-                    None => host.to_string(),
-                };
-                if let Ok(hv) = HeaderValue::from_str(&hval) {
-                    hop_headers.insert(http::header::HOST, hv);
-                }
-            }
-            let (_, xconn) = cross_origin_conn.as_mut().unwrap();
-            xconn
-                .execute(
-                    &current_method,
-                    &next_uri,
-                    &hop_headers,
-                    &current_body,
-                    config.timeout,
-                    clock,
-                )
-                .await
-        };
-
-        resp = hop_res.map_err(RedirectExecError::Transport)?;
-        total_sent += resp.bytes_sent;
-        total_recv += resp.bytes_received;
-        current_url = next_url;
-    }
-
-    let end_raw = resp.completed_raw;
-    resp.bytes_sent = total_sent;
-    resp.bytes_received = total_recv;
-    resp.raw_latency_ns = clock.delta_as_nanos(chain_start_raw, end_raw);
-    resp.phases = first_phases;
-    Ok(resp)
-}
-
-struct CachedRedirectHop {
-    from_url: String,
-    raw_location: String,
-    method: Method,
-    body_empty: bool,
-    next_url: url::Url,
-    wire_req: Bytes,
-}
-
-/// Executes a request on `LeanConnection` and follows up to `config.protocol.follow_redirects`
-/// HTTP redirect hops, re-validating guardrails on every `Location`, caching pre-validated
-/// same-origin wire requests, and reusing the persistent keep-alive socket on same-origin hops.
-async fn execute_lean_with_redirects(
-    conn: &mut LeanConnection,
-    target: &PreparedTarget,
-    config: &RunConfig,
-    watchdog_counters: &Arc<WatchdogCounters>,
-    clock: &Clock,
-    wire_cache: &mut Vec<CachedRedirectHop>,
-) -> Result<LeanResponse, RedirectExecError> {
-    let chain_start_raw = clock.raw();
-    let max_hops = config.protocol.follow_redirects;
-    let mut resp = conn
-        .execute(&target.wire_req, config.timeout, clock)
-        .await
-        .map_err(RedirectExecError::Transport)?;
-
-    // Fast path: non-redirect response incurs zero URL/method/body clones.
-    if max_hops == 0 || conn.redirect_location().is_none() {
-        return Ok(resp);
-    }
-
-    let mut current_url_ref: Option<url::Url> = None;
-    let mut current_url_cache_idx: Option<usize> = None;
-    let mut current_method_is_get = target.method == Method::GET;
-    let mut current_method_override: Option<Method> = None;
-    let mut current_body_empty = target.body.is_empty();
-    let mut total_sent = resp.bytes_sent;
-    let mut total_recv = resp.bytes_received;
-    let first_phases = resp.phases;
-    let mut cross_origin_conn: Option<(url::Url, LeanConnection)> = None;
-
-    for _hop in 0..max_hops {
-        let cur_method: &Method = if let Some(ref m) = current_method_override {
-            m
-        } else if current_method_is_get {
-            &Method::GET
-        } else {
-            &target.method
-        };
-        let next_is_get = if matches!(resp.status_code, 301..=303)
-            && *cur_method != Method::GET
-            && *cur_method != Method::HEAD
-        {
-            current_method_is_get = true;
-            current_method_override = None;
-            current_body_empty = true;
-            true
-        } else {
-            current_method_is_get
-        };
-        let effective_method: &Method = if let Some(ref m) = current_method_override {
-            m
-        } else if next_is_get {
-            &Method::GET
-        } else {
-            &target.method
-        };
-
-        // Zero-allocation fast path for cached, already-guardrail-validated same-origin hops.
-        if cross_origin_conn.is_none() {
-            let Some(loc_str) = conn.redirect_location() else {
-                break;
-            };
-            let cur_url_str: &str = if let Some(idx) = current_url_cache_idx {
-                wire_cache[idx].next_url.as_str()
-            } else if let Some(ref u) = current_url_ref {
-                u.as_str()
-            } else {
-                target.base_url.as_str()
-            };
-            if let Some(hit_idx) = wire_cache.iter().position(|e| {
-                e.raw_location == loc_str
-                    && e.from_url == cur_url_str
-                    && e.method == *effective_method
-                    && e.body_empty == current_body_empty
-            }) {
-                conn.clear_redirect_location();
-                let hop_wire = wire_cache[hit_idx].wire_req.clone();
-                resp = conn
-                    .execute(&hop_wire, config.timeout, clock)
-                    .await
-                    .map_err(RedirectExecError::Transport)?;
-                total_sent += resp.bytes_sent;
-                total_recv += resp.bytes_received;
-                current_url_cache_idx = Some(hit_idx);
-                continue;
-            }
-        }
-
-        let loc_opt = if let Some((_, ref mut xconn)) = cross_origin_conn {
-            xconn.take_redirect_location()
-        } else {
-            conn.take_redirect_location()
-        };
-        let Some(loc) = loc_opt else {
-            break;
-        };
-        let base_for_join: &url::Url = if let Some(idx) = current_url_cache_idx {
-            &wire_cache[idx].next_url
-        } else if let Some(ref u) = current_url_ref {
-            u
-        } else {
-            &target.base_url
-        };
-        let Ok(next_url) = base_for_join.join(&loc) else {
-            break;
-        };
-        if let Err(CelerError::GuardrailViolation(msg)) = config.guardrails.validate_url(&next_url) {
-            return Err(RedirectExecError::GuardrailViolation(msg));
-        }
-
-        let effective_body: &Bytes = if current_body_empty {
-            &Bytes::new()
-        } else {
-            &target.body
-        };
-
-        let hop_res = if same_origin(&next_url, &target.base_url) {
-            let from_url_owned = base_for_join.as_str().to_string();
-            cross_origin_conn = None;
-            let empty_hdrs: Vec<(String, String)> = target
-                .headers
-                .iter()
-                .filter(|(k, _)| *k != http::header::HOST && *k != http::header::CONNECTION)
-                .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.to_string(), vs.to_string())))
-                .collect();
-            let built = celer_core::build_http1_wire_request(
-                effective_method,
-                &next_url,
-                &empty_hdrs,
-                effective_body,
-                config.protocol.keep_alive,
-            )
-            .map_err(|_| {
-                let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
-                RedirectExecError::Transport((
-                    TransportErrorKind::ProtocolError,
-                    first_phases,
-                    elapsed,
-                ))
-            })?;
-            if wire_cache.len() < 64 {
-                wire_cache.push(CachedRedirectHop {
-                    from_url: from_url_owned,
-                    raw_location: loc,
-                    method: effective_method.clone(),
-                    body_empty: current_body_empty,
-                    next_url: next_url.clone(),
-                    wire_req: built.clone(),
-                });
-                current_url_cache_idx = Some(wire_cache.len() - 1);
-            } else {
-                current_url_cache_idx = None;
-            }
-            conn.execute(&built, config.timeout, clock).await
-        } else {
-            current_url_cache_idx = None;
-            let need_new = cross_origin_conn
-                .as_ref()
-                .is_none_or(|(orig, _)| !same_origin(orig, &next_url));
-            if need_new {
-                let dns = DnsCache::new(&next_url, &config.dns, &config.guardrails)
-                    .await
-                    .map_err(|_| {
-                        let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
-                        RedirectExecError::Transport((
-                            TransportErrorKind::DnsError,
-                            first_phases,
-                            elapsed,
-                        ))
-                    })?;
-                let tls = if next_url.scheme().eq_ignore_ascii_case("https") {
-                    Some(
-                        TlsContext::build(&next_url, &config.tls, vec![b"http/1.1".to_vec()])
-                            .map_err(|_| {
-                                let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
-                                RedirectExecError::Transport((
-                                    TransportErrorKind::TlsError,
-                                    first_phases,
-                                    elapsed,
-                                ))
-                            })?,
-                    )
-                } else {
-                    None
-                };
-                let mut xconn = LeanConnection::new(
-                    dns,
-                    tls,
-                    config.protocol.local_addrs.clone(),
-                    watchdog_counters.clone(),
-                    config.protocol.keep_alive,
-                    config.record_phase_timings,
-                );
-                xconn.set_capture_redirect(true);
-                cross_origin_conn = Some((next_url.clone(), xconn));
-            }
-            let empty_hdrs: Vec<(String, String)> = target
-                .headers
-                .iter()
-                .filter(|(k, _)| *k != http::header::HOST && *k != http::header::CONNECTION)
-                .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.to_string(), vs.to_string())))
-                .collect();
-            let hop_wire = celer_core::build_http1_wire_request(
-                effective_method,
-                &next_url,
-                &empty_hdrs,
-                effective_body,
-                config.protocol.keep_alive,
-            )
-            .map_err(|_| {
-                let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
-                RedirectExecError::Transport((
-                    TransportErrorKind::ProtocolError,
-                    first_phases,
-                    elapsed,
-                ))
-            })?;
-            let (_, xconn) = cross_origin_conn.as_mut().unwrap();
-            xconn.execute(&hop_wire, config.timeout, clock).await
-        };
-
-        resp = hop_res.map_err(RedirectExecError::Transport)?;
-        total_sent += resp.bytes_sent;
-        total_recv += resp.bytes_received;
-        if current_url_cache_idx.is_none() {
-            current_url_ref = Some(next_url);
-        }
-    }
-
-    let end_raw = resp.completed_raw;
-    resp.bytes_sent = total_sent;
-    resp.bytes_received = total_recv;
-    resp.raw_latency_ns = clock.delta_as_nanos(chain_start_raw, end_raw);
-    resp.phases = first_phases;
-    Ok(resp)
 }

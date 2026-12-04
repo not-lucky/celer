@@ -130,7 +130,6 @@ pub fn parse_vegeta_targets<R: Read>(
         feeders: Vec::new(),
         scenarios,
         replay_schedule: None,
-        lua_script: None,
     })
 }
 
@@ -188,7 +187,6 @@ pub fn parse_siege_urls<R: Read>(
                 feeders: Vec::new(),
                 scenarios,
                 replay_schedule: None,
-        lua_script: None,
             })
         }
         UrlOrder::Sequential => {
@@ -219,7 +217,6 @@ pub fn parse_siege_urls<R: Read>(
                     steps,
                 }],
                 replay_schedule: None,
-        lua_script: None,
             })
         }
     }
