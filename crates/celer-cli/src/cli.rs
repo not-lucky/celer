@@ -314,6 +314,10 @@ pub struct RunArgs {
     #[arg(long = "follow-redirects", default_value_t = 0)]
     pub follow_redirects: usize,
 
+    /// Decompress gzip-encoded HTTP response bodies (adds Accept-Encoding: gzip if unset)
+    #[arg(long = "decompress")]
+    pub decompress: bool,
+
     /// Skip TLS certificate verification (use for self-signed test servers)
     #[arg(short = 'k', long = "insecure")]
     pub insecure: bool,
@@ -931,6 +935,7 @@ pub fn build_run_config_and_plan(args: &RunArgs) -> Result<(RunConfig, ScenarioP
     cfg.protocol.pipeline = args.pipeline.max(1);
     cfg.protocol.h2_max_concurrent_streams = args.h2_streams.max(1);
     cfg.protocol.follow_redirects = args.follow_redirects;
+    cfg.protocol.decompress = args.decompress;
     cfg.protocol.local_addrs = args.local_addr.clone();
 
     cfg.tls = TlsConfig {

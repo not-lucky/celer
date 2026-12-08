@@ -54,8 +54,12 @@ async fn run_watchdog(
     cancel: CancellationToken,
 ) -> WatchdogReport {
     let clock = Clock::new();
-    let mut cpu_samples = Vec::new();
-    let mut lag_samples_ms = Vec::new();
+    const MAX_CPU_SAMPLES: usize = 1024;
+    const MAX_LAG_SAMPLES: usize = 4096;
+    let mut cpu_samples = Vec::with_capacity(64);
+    let mut cpu_idx = 0usize;
+    let mut lag_samples_ms = Vec::with_capacity(256);
+    let mut lag_idx = 0usize;
     let mut high_cpu_streak = 0usize;
     let mut cpu_saturated = false;
     let mut peak_rss_bytes = 0u64;
@@ -76,7 +80,13 @@ async fn run_watchdog(
         }
         let elapsed_ns = clock.delta_as_nanos(before, clock.raw());
         let drift_ns = elapsed_ns.saturating_sub(interval_ns);
-        lag_samples_ms.push(drift_ns as f64 / 1_000_000.0);
+        let drift_ms = drift_ns as f64 / 1_000_000.0;
+        if lag_samples_ms.len() < MAX_LAG_SAMPLES {
+            lag_samples_ms.push(drift_ms);
+        } else {
+            lag_samples_ms[lag_idx] = drift_ms;
+            lag_idx = (lag_idx + 1) % MAX_LAG_SAMPLES;
+        }
 
         tick_count += 1;
         if tick_count % 25 == 0 {
@@ -89,7 +99,12 @@ async fn run_watchdog(
 
             let cpu_pct =
                 (delta_cpu_us as f64 / (wall_us as f64 * allocated_threads as f64)) * 100.0;
-            cpu_samples.push(cpu_pct);
+            if cpu_samples.len() < MAX_CPU_SAMPLES {
+                cpu_samples.push(cpu_pct);
+            } else {
+                cpu_samples[cpu_idx] = cpu_pct;
+                cpu_idx = (cpu_idx + 1) % MAX_CPU_SAMPLES;
+            }
             if cpu_pct > 85.0 {
                 high_cpu_streak += 1;
                 if high_cpu_streak >= 3 {

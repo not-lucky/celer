@@ -11,10 +11,28 @@ pub const HIST_SIGFIGS: u8 = 3;
 /// Default bounded inspector ring buffer capacity per worker.
 pub const DEFAULT_INSPECTOR_CAPACITY: usize = 256;
 
+/// 2 significant digits (1% precision, ~10x smaller memory footprint) for diagnostic phase histograms.
+pub const PHASE_HIST_SIGFIGS: u8 = 2;
+
+/// Initial latency histogram upper bound (10 ms, auto-resizes seamlessly up to 1 hour).
+/// Starts at ~18 KiB instead of ~220 KiB for faster cold start and tighter L1/L2 cache residency.
+const HIST_INIT_MAX_NS: u64 = 10_000_000;
+/// Initial phase histogram upper bound (1 ms, auto-resizes seamlessly).
+const PHASE_HIST_INIT_MAX_NS: u64 = 1_000_000;
+
 /// Creates a standard Celer nanosecond histogram with auto-resize enabled.
 pub fn new_latency_histogram() -> Histogram<u64> {
-    let mut h = Histogram::<u64>::new_with_bounds(HIST_MIN_NS, HIST_MAX_NS, HIST_SIGFIGS)
+    let mut h = Histogram::<u64>::new_with_bounds(HIST_MIN_NS, HIST_INIT_MAX_NS, HIST_SIGFIGS)
         .expect("valid constant HdrHistogram bounds");
+    h.auto(true);
+    h
+}
+
+/// Creates a compact L2-cache-friendly nanosecond histogram for per-phase diagnostic timings.
+pub fn new_phase_histogram() -> Histogram<u64> {
+    let mut h =
+        Histogram::<u64>::new_with_bounds(HIST_MIN_NS, PHASE_HIST_INIT_MAX_NS, PHASE_HIST_SIGFIGS)
+            .expect("valid constant phase HdrHistogram bounds");
     h.auto(true);
     h
 }
@@ -155,17 +173,17 @@ impl WorkerMetrics {
             } else {
                 None
             },
-            phase_dns: new_latency_histogram(),
-            phase_tcp: new_latency_histogram(),
-            phase_tls: new_latency_histogram(),
-            phase_write: new_latency_histogram(),
-            phase_ttfb: new_latency_histogram(),
-            phase_body: new_latency_histogram(),
+            phase_dns: new_phase_histogram(),
+            phase_tcp: new_phase_histogram(),
+            phase_tls: new_phase_histogram(),
+            phase_write: new_phase_histogram(),
+            phase_ttfb: new_phase_histogram(),
+            phase_body: new_phase_histogram(),
             status_counts: [0; 600],
             other_status_counts: BTreeMap::new(),
             error_counts: [0; 8],
             rps_series,
-            recent_failures: VecDeque::with_capacity(DEFAULT_INSPECTOR_CAPACITY),
+            recent_failures: VecDeque::new(),
             inspector_capacity: DEFAULT_INSPECTOR_CAPACITY,
             last_snap_completed: 0,
             last_snap_errors: 0,
@@ -261,7 +279,15 @@ impl WorkerMetrics {
             }
         }
 
-        if record_phases {
+        if record_phases
+            && (phases.dns_ns
+                | phases.tcp_connect_ns
+                | phases.tls_handshake_ns
+                | phases.req_write_ns
+                | phases.ttfb_ns
+                | phases.body_read_ns)
+                != 0
+        {
             if phases.dns_ns > 0 {
                 let _ = self.phase_dns.record(phases.dns_ns);
             }

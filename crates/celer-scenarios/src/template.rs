@@ -108,6 +108,21 @@ pub fn compile_template(input: &str, vars: &mut VarTable) -> Vec<TemplateSegment
     segments
 }
 
+#[inline]
+fn push_u64_ascii(mut n: u64, out: &mut BytesMut) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.put_slice(&buf[i..]);
+}
+
 /// Renders pre-compiled bytecode segments directly into a reusable `BytesMut` scratch buffer
 /// using O(1) integer slot indexing (zero `HashMap` lookups).
 pub fn render_template<R: Rng>(
@@ -127,20 +142,24 @@ pub fn render_template<R: Rng>(
             }
             TemplateSegment::Generator(kind) => match kind {
                 GeneratorKind::UuidV4 => {
-                    let id = uuid::Uuid::new_v4();
+                    let mut bytes = [0u8; 16];
+                    rng.fill(&mut bytes);
+                    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                    let id = uuid::Uuid::from_bytes(bytes);
                     let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
                     let s = id.hyphenated().encode_lower(&mut buf);
                     out.put_slice(s.as_bytes());
                 }
                 GeneratorKind::RandInt => {
                     let v: u64 = rng.gen_range(0..1_000_000);
-                    out.put_slice(v.to_string().as_bytes());
+                    push_u64_ascii(v, out);
                 }
                 GeneratorKind::TimestampMs => {
                     let ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis());
-                    out.put_slice(ms.to_string().as_bytes());
+                        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
+                    push_u64_ascii(ms, out);
                 }
             },
         }

@@ -42,6 +42,17 @@ impl TlsContext {
             }
             base_provider.cipher_suites = suites;
         }
+        // Prefer X25519 first for compact 32-byte TLS 1.3 ClientHello key shares (matching
+        // OpenSSL/oha/wrk/h2load defaults while keeping post-quantum & NIST groups as fallback).
+        if let Some(pos) = base_provider
+            .kx_groups
+            .iter()
+            .position(|g| g.name() == rustls::NamedGroup::X25519)
+            && pos > 0
+        {
+            let x25519 = base_provider.kx_groups.remove(pos);
+            base_provider.kx_groups.insert(0, x25519);
+        }
         let provider: Arc<CryptoProvider> = Arc::new(base_provider);
 
         let versions: Vec<&'static rustls::SupportedProtocolVersion> =

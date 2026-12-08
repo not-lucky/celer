@@ -20,6 +20,8 @@ celer-metrics.workspace = true
 celer-scenarios.workspace = true
 chrono.workspace = true
 core_affinity.workspace = true
+flate2.workspace = true
+h2.workspace = true
 h3 = { workspace = true, optional = true }
 h3-quinn = { workspace = true, optional = true }
 hickory-resolver.workspace = true
@@ -29,6 +31,7 @@ httparse.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
+memchr.workspace = true
 quanta.workspace = true
 quinn = { workspace = true, optional = true }
 rand.workspace = true

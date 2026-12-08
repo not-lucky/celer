@@ -690,12 +690,29 @@ pub fn extract_stratified_samples_ms(h: &Histogram<u64>, max_samples: usize) -> 
         }
         return out;
     }
-    // Stratified quantile grid preserving exact empirical CDF across the full tail.
+    // Single-pass stratified quantile grid preserving exact empirical CDF across the full tail.
     let mut out = Vec::with_capacity(max_samples);
-    for i in 0..max_samples {
-        let q = (i as f64 + 0.5) / (max_samples as f64);
-        let ns = h.value_at_quantile(q);
-        out.push(ns as f64 / 1_000_000.0);
+    let total_f = h.len() as f64;
+    let max_f = max_samples as f64;
+    let mut next_i = 0usize;
+    let mut next_target = ((0.5 / max_f) * total_f).ceil().max(1.0) as u64;
+    let mut cum = 0u64;
+    for v in h.iter_recorded() {
+        cum += v.count_at_value();
+        let ms = v.value_iterated_to() as f64 / 1_000_000.0;
+        while next_i < max_samples && cum >= next_target {
+            out.push(ms);
+            next_i += 1;
+            if next_i < max_samples {
+                next_target = (((next_i as f64 + 0.5) / max_f) * total_f).ceil().max(1.0) as u64;
+            }
+        }
+        if next_i >= max_samples {
+            break;
+        }
+    }
+    while out.len() < max_samples {
+        out.push(h.max() as f64 / 1_000_000.0);
     }
     out
 }
@@ -888,8 +905,8 @@ fn bootstrap_quantile_cis(
         for _ in 0..n2 {
             buf2.push(candidate[rng.gen_range(0..n2)]);
         }
-        buf1.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        buf2.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        buf1.sort_unstable_by(f64::total_cmp);
+        buf2.sort_unstable_by(f64::total_cmp);
 
         for (qi, &q) in quantiles.iter().enumerate() {
             let q1 = sorted_quantile(&buf1, q);
@@ -904,7 +921,7 @@ fn bootstrap_quantile_cis(
     deltas
         .into_iter()
         .map(|mut d| {
-            d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            d.sort_unstable_by(f64::total_cmp);
             (sorted_quantile(&d, lo_q), sorted_quantile(&d, hi_q))
         })
         .collect()

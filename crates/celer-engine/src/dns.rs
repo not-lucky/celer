@@ -81,6 +81,20 @@ impl DnsCache {
         Ok(cache)
     }
 
+    /// Returns pre-resolved socket addresses when static or TTL-cached (for sync epoll workers).
+    pub fn cached_addrs(&self) -> Option<Vec<SocketAddr>> {
+        if let Some(addr) = self.static_addr {
+            return Some(vec![addr]);
+        }
+        if self.cache_mode == DnsCacheMode::Ttl {
+            let guard = self.addrs.load();
+            if !guard.is_empty() {
+                return Some((**guard).clone());
+            }
+        }
+        None
+    }
+
     /// Resolves a `SocketAddr` for dialing, returning `(addr, dns_elapsed_ns)`.
     /// On cache hits or IP literals, `dns_elapsed_ns` is `0` with zero locks.
     pub async fn resolve(&self, clock: &Clock) -> Result<(SocketAddr, u64), CelerError> {

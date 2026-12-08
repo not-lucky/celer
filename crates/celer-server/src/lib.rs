@@ -16,13 +16,15 @@ use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use rand::Rng;
 use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tower::Service;
 
 /// Default maximum response size cap (16 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -48,9 +50,78 @@ impl Default for ServerConfig {
 
 #[derive(Clone)]
 struct AppState {
-    /// Pre-allocated zero-copy static response slab for `?size=N`.
-    payload_slab: Bytes,
+    /// Lazily allocated zero-copy static response slab for `?size=N` (saves 16 MiB RSS when unused).
+    payload_slab: Arc<OnceLock<Bytes>>,
+    max_response_bytes: usize,
     default_body: Bytes,
+}
+
+impl AppState {
+    fn new(max_response_bytes: usize) -> Self {
+        Self {
+            payload_slab: Arc::new(OnceLock::new()),
+            max_response_bytes: max_response_bytes.max(64),
+            default_body: Bytes::from_static(b"ok\n"),
+        }
+    }
+
+    #[inline]
+    fn slab(&self) -> &Bytes {
+        self.payload_slab
+            .get_or_init(|| Bytes::from(vec![b'c'; self.max_response_bytes]))
+    }
+}
+
+/// Zero-allocation `hyper::body::Body` over a single `Bytes` buffer (avoids `axum::body::Body` boxing).
+struct FullBytesBody(Option<Bytes>);
+
+impl hyper::body::Body for FullBytesBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    #[inline]
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.0.take().map(|b| Ok(hyper::body::Frame::data(b))))
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(Bytes::is_empty)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        let len = self.0.as_ref().map_or(0, Bytes::len) as u64;
+        hyper::body::SizeHint::with_exact(len)
+    }
+}
+
+enum HyperRespFuture {
+    Ready(Option<Result<hyper::Response<FullBytesBody>, std::convert::Infallible>>),
+    Slow(
+        Pin<
+            Box<
+                dyn Future<
+                        Output = Result<hyper::Response<FullBytesBody>, std::convert::Infallible>,
+                    > + Send,
+            >,
+        >,
+    ),
+}
+
+impl Future for HyperRespFuture {
+    type Output = Result<hyper::Response<FullBytesBody>, std::convert::Infallible>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut *self {
+            HyperRespFuture::Ready(res) => Poll::Ready(res.take().expect("polled after Ready")),
+            HyperRespFuture::Slow(fut) => fut.as_mut().poll(cx),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -65,12 +136,7 @@ struct EchoPayload {
 
 /// Builds the Axum router implementing `?size`, `?delay`, `?status`, `?echo`, and `?header`.
 pub fn build_router(max_response_bytes: usize) -> Router {
-    let slab_size = max_response_bytes.max(64);
-    let slab = Bytes::from(vec![b'c'; slab_size]);
-    let state = Arc::new(AppState {
-        payload_slab: slab,
-        default_body: Bytes::from_static(b"ok\n"),
-    });
+    let state = Arc::new(AppState::new(max_response_bytes));
 
     Router::new()
         .route("/", any(handle_request))
@@ -95,7 +161,7 @@ async fn handle_request(State(state): State<Arc<AppState>>, req: Request) -> Res
         match k {
             "size" => {
                 if let Ok(n) = v.parse::<usize>() {
-                    size_param = Some(n.min(state.payload_slab.len()));
+                    size_param = Some(n.min(state.max_response_bytes));
                 }
             }
             "delay" => {
@@ -166,7 +232,7 @@ async fn handle_request(State(state): State<Arc<AppState>>, req: Request) -> Res
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
             .collect();
-        let body_bytes = axum::body::to_bytes(req.into_body(), state.payload_slab.len())
+        let body_bytes = axum::body::to_bytes(req.into_body(), state.max_response_bytes)
             .await
             .unwrap_or_default();
         let payload = EchoPayload {
@@ -186,7 +252,7 @@ async fn handle_request(State(state): State<Arc<AppState>>, req: Request) -> Res
     }
 
     let body = match size_param {
-        Some(n) => state.payload_slab.slice(0..n),
+        Some(n) => state.slab().slice(0..n),
         None => state.default_body.clone(),
     };
 
@@ -252,13 +318,165 @@ pub async fn start_test_server(
     Ok((local_addr, handle))
 }
 
+/// Zero-overhead direct Hyper handler bypassing Axum Router cloning and Body boxing on the hot path.
+fn handle_hyper_request(
+    state: Arc<AppState>,
+    req: hyper::Request<hyper::body::Incoming>,
+) -> HyperRespFuture {
+    let query_str = req.uri().query().unwrap_or("");
+
+    // Ultra-fast zero-alloc synchronous path for empty query or single `?size=N` parameter.
+    if query_str.is_empty() {
+        return HyperRespFuture::Ready(Some(Ok(hyper::Response::new(FullBytesBody(Some(
+            state.default_body.clone(),
+        ))))));
+    }
+    if let Some(rest) = query_str.strip_prefix("size=")
+        && !rest.contains('&')
+        && let Ok(n) = rest.parse::<usize>()
+    {
+        let body = state.slab().slice(0..n.min(state.max_response_bytes));
+        return HyperRespFuture::Ready(Some(Ok(hyper::Response::new(FullBytesBody(Some(body))))));
+    }
+
+    HyperRespFuture::Slow(Box::pin(handle_hyper_request_slow(state, req)))
+}
+
+async fn handle_hyper_request_slow(
+    state: Arc<AppState>,
+    req: hyper::Request<hyper::body::Incoming>,
+) -> Result<hyper::Response<FullBytesBody>, std::convert::Infallible> {
+    let query_str = req.uri().query().unwrap_or("");
+
+    // General path for delay/status/header/echo queries.
+    let mut size_param: Option<usize> = None;
+    let mut delay_spec: Option<(Duration, Duration)> = None;
+    let mut status_rules: Vec<(u16, f64)> = Vec::new();
+    let mut custom_headers: Vec<(String, String)> = Vec::new();
+    let mut echo = false;
+
+    for pair in query_str.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "size" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    size_param = Some(n.min(state.max_response_bytes));
+                }
+            }
+            "delay" => {
+                delay_spec = parse_delay_spec(v);
+            }
+            "status" => {
+                if let Some(rule) = parse_status_rule(v) {
+                    status_rules.push(rule);
+                }
+            }
+            "echo" => {
+                echo = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "header" => {
+                if let Some((hk, hv)) = v.split_once(':') {
+                    custom_headers.push((hk.trim().to_string(), hv.trim().to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((base_delay, jitter)) = delay_spec {
+        let actual_delay = if jitter.is_zero() {
+            base_delay
+        } else {
+            let jitter_ns = jitter.as_nanos() as i128;
+            let offset_ns = rand::thread_rng().gen_range(-jitter_ns..=jitter_ns);
+            let total_ns = (base_delay.as_nanos() as i128 + offset_ns).max(0) as u64;
+            Duration::from_nanos(total_ns)
+        };
+        if !actual_delay.is_zero() {
+            tokio::time::sleep(actual_delay).await;
+        }
+    }
+
+    let mut status = StatusCode::OK;
+    if !status_rules.is_empty() {
+        let roll: f64 = rand::thread_rng().r#gen();
+        let mut cumulative = 0.0;
+        for (code, prob) in status_rules {
+            cumulative += prob;
+            if roll < cumulative {
+                if let Ok(sc) = StatusCode::from_u16(code) {
+                    status = sc;
+                }
+                break;
+            }
+        }
+    }
+
+    if echo {
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+        let query = req.uri().query().map(ToString::to_string);
+        let headers: Vec<(String, String)> = req
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
+            .collect();
+        let body_bytes = axum::body::to_bytes(Body::new(req.into_body()), state.max_response_bytes)
+            .await
+            .unwrap_or_default();
+        let payload = EchoPayload {
+            method,
+            path,
+            query,
+            headers,
+            body_len: body_bytes.len(),
+            body_utf8: String::from_utf8_lossy(&body_bytes).into_owned(),
+        };
+        let json_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let mut resp = hyper::Response::new(FullBytesBody(Some(Bytes::from(json_bytes))));
+        *resp.status_mut() = status;
+        resp.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        for (hk, hv) in custom_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(hk.as_bytes()),
+                HeaderValue::from_str(&hv),
+            ) {
+                resp.headers_mut().append(name, val);
+            }
+        }
+        return Ok(resp);
+    }
+
+    let body = match size_param {
+        Some(n) => state.slab().slice(0..n),
+        None => state.default_body.clone(),
+    };
+    let mut resp = hyper::Response::new(FullBytesBody(Some(body)));
+    *resp.status_mut() = status;
+    for (hk, hv) in custom_headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(hk.as_bytes()),
+            HeaderValue::from_str(&hv),
+        ) {
+            resp.headers_mut().append(name, val);
+        }
+    }
+    Ok(resp)
+}
+
 async fn serve_with_listener(
     listener: TcpListener,
     max_response_bytes: usize,
     http2: bool,
     cancel: CancellationToken,
 ) -> Result<(), CelerError> {
-    let router = build_router(max_response_bytes);
+    let state = Arc::new(AppState::new(max_response_bytes));
 
     loop {
         tokio::select! {
@@ -269,21 +487,19 @@ async fn serve_with_listener(
                 let Ok((stream, _peer)) = accept_res else { continue };
                 let _ = stream.set_nodelay(true);
                 let io = TokioIo::new(stream);
-                let router_clone = router.clone();
+                let st = state.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let mut r = router_clone.clone();
-                        async move {
-                            let axum_req = req.map(Body::new);
-                            r.call(axum_req).await
-                        }
+                        handle_hyper_request(st.clone(), req)
                     });
                     if http2 {
-                        let builder = AutoServerBuilder::new(TokioExecutor::new());
+                        let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+                        builder.http1().pipeline_flush(true);
                         let _ = builder.serve_connection(io, svc).await;
                     } else {
                         let _ = hyper::server::conn::http1::Builder::new()
                             .keep_alive(true)
+                            .pipeline_flush(true)
                             .serve_connection(io, svc)
                             .await;
                     }

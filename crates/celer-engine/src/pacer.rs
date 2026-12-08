@@ -121,7 +121,7 @@ impl Pacer {
                 self.update_rate(now_ns, control);
             }
 
-            if now_ns < self.next_deadline_ns {
+            let dispatched_at_ns = if now_ns < self.next_deadline_ns {
                 let remaining_ns = self.next_deadline_ns - now_ns;
                 if remaining_ns > SLEEP_THRESHOLD_NS {
                     let sleep_ns = if remaining_ns > LONG_SLEEP_THRESHOLD_NS {
@@ -139,17 +139,20 @@ impl Pacer {
                     tokio::task::yield_now().await;
                     continue;
                 } else {
-                    while self.clock.delta_as_nanos(self.start_raw, self.clock.raw())
-                        < self.next_deadline_ns
-                    {
+                    loop {
+                        let t = self.clock.delta_as_nanos(self.start_raw, self.clock.raw());
+                        if t >= self.next_deadline_ns {
+                            break t;
+                        }
                         std::hint::spin_loop();
                     }
                 }
-            } else if now_ns - self.next_deadline_ns > 1_000_000 {
-                self.delayed_ticks += 1;
-            }
-
-            let dispatched_at_ns = self.clock.delta_as_nanos(self.start_raw, self.clock.raw());
+            } else {
+                if now_ns - self.next_deadline_ns > 1_000_000 {
+                    self.delayed_ticks += 1;
+                }
+                now_ns
+            };
             let scheduled_at_ns = self.next_deadline_ns;
             let expected_interval_ns = self.sample_interval_ns();
             self.next_deadline_ns = self.next_deadline_ns.saturating_add(expected_interval_ns);

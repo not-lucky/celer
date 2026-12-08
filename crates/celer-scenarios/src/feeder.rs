@@ -49,6 +49,9 @@ impl BackingStore {
     }
 }
 
+#[repr(align(64))]
+struct PaddedCursor(AtomicUsize);
+
 /// Memory-mapped data feeder with pre-indexed byte line offsets for low-RAM million-row datasets.
 pub struct MmapFeeder {
     name: String,
@@ -58,7 +61,7 @@ pub struct MmapFeeder {
     headers: Vec<String>,
     /// Byte offset spans `(start, end)` for each data row in `backing`.
     row_spans: Vec<(usize, usize)>,
-    cursor: AtomicUsize,
+    cursor: PaddedCursor,
 }
 
 impl MmapFeeder {
@@ -129,7 +132,7 @@ impl MmapFeeder {
             backing,
             headers,
             row_spans: all_spans,
-            cursor: AtomicUsize::new(0),
+            cursor: PaddedCursor(AtomicUsize::new(0)),
         }))
     }
 
@@ -158,10 +161,10 @@ impl MmapFeeder {
             return false;
         }
         let idx = match self.strategy {
-            FeederStrategy::RoundRobin => self.cursor.fetch_add(1, Ordering::Relaxed) % len,
+            FeederStrategy::RoundRobin => self.cursor.0.fetch_add(1, Ordering::Relaxed) % len,
             FeederStrategy::Random => rng.gen_range(0..len),
             FeederStrategy::Unique => {
-                let i = self.cursor.fetch_add(1, Ordering::Relaxed);
+                let i = self.cursor.0.fetch_add(1, Ordering::Relaxed);
                 if i >= len {
                     return false;
                 }
@@ -235,9 +238,29 @@ fn json_scalar_to_string(v: &serde_json::Value) -> String {
 }
 
 fn first_non_empty_line(bytes: &[u8]) -> Option<&str> {
-    let spans = index_non_empty_lines(bytes);
-    let &(s, e) = spans.first()?;
-    std::str::from_utf8(&bytes[s..e]).ok().map(str::trim)
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let mut end = i;
+            if end > start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            if end > start && bytes[start..end].iter().any(|c| !c.is_ascii_whitespace()) {
+                return std::str::from_utf8(&bytes[start..end]).ok().map(str::trim);
+            }
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        let mut end = bytes.len();
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        if end > start && bytes[start..end].iter().any(|c| !c.is_ascii_whitespace()) {
+            return std::str::from_utf8(&bytes[start..end]).ok().map(str::trim);
+        }
+    }
+    None
 }
 
 fn index_non_empty_lines(bytes: &[u8]) -> Vec<(usize, usize)> {
