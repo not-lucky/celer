@@ -268,7 +268,8 @@ async fn e2e_curl_paste_targets_replay_openapi_and_init() {
         .unwrap();
     assert_eq!(rep_out.status.code(), Some(0));
     let rj: serde_json::Value = serde_json::from_slice(&rep_out.stdout).unwrap();
-    assert_eq!(rj["throughput"]["total_completed"], 2);
+    // Default concurrency is 4 VUs x 2 logged entries = 8 completed requests.
+    assert_eq!(rj["throughput"]["total_completed"], 8);
 
     // 3. `celer openapi`
     let spec_path = dir.path().join("openapi.yaml");

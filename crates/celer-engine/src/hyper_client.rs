@@ -1022,7 +1022,16 @@ impl SharedH2Connection {
             if sender.is_none() && want_more {
                 let mut conn_phases = PhaseTimings::default();
                 let t0 = clock.raw();
-                match self.get_sender(clock, &mut conn_phases).await {
+                let sender_res = match tokio::time::timeout(
+                    timeout,
+                    self.get_sender(clock, &mut conn_phases),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(TransportErrorKind::Timeout),
+                };
+                match sender_res {
                     Ok(pair) => {
                         sender = Some(pair);
                     }
@@ -1046,9 +1055,16 @@ impl SharedH2Connection {
             let mut needs_reconnect = false;
             let mut deadline_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
             let mut last_timeout_sweep_raw = clock.raw();
+            let mut registered_waker: Option<Waker> = None;
 
             std::future::poll_fn(|cx| {
-                ready_set.register_parent(cx.waker());
+                if registered_waker
+                    .as_ref()
+                    .is_none_or(|w| !w.will_wake(cx.waker()))
+                {
+                    ready_set.register_parent(cx.waker());
+                    registered_waker = Some(cx.waker().clone());
+                }
                 let mut poll_newly_only = false;
                 loop {
                     let now_raw = clock.raw();
@@ -1371,6 +1387,24 @@ impl SharedH2Connection {
                                     Poll::Ready(Err(_)) => {
                                         self.invalidate_generation(gen_id);
                                         sender = None;
+                                        // Fail any orphaned in-flight streams on the dead connection.
+                                        let err_raw = clock.raw();
+                                        for slot in &mut slots {
+                                            if let Some(st) = slot.take() {
+                                                in_flight_count = in_flight_count.saturating_sub(1);
+                                                let elapsed_ns =
+                                                    clock.delta_as_nanos(st.start_raw, err_raw);
+                                                if !on_event(BatchedH2Event::Err {
+                                                    req_id: st.req_id,
+                                                    kind: TransportErrorKind::TcpReset,
+                                                    phases: st.phases,
+                                                    elapsed_ns,
+                                                }) {
+                                                    abort_loop = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
                                         needs_reconnect = true;
                                         return Poll::Ready(());
                                     }

@@ -52,10 +52,11 @@ pub async fn run_ping(args: &PingArgs, cancel: CancellationToken) -> Result<i32,
     let plan = ScenarioPlan::single_request(method, url.clone(), headers, Bytes::new(), false)?;
     let mut samples: Vec<RequestSample> = Vec::with_capacity(args.count as usize);
 
+    let safe_target = celer_core::redact_url(&url, true);
     if !args.json {
         println!(
             "PING {} ({} probes @ 1 RPS, fresh connections)\n",
-            args.target, args.count
+            safe_target, args.count
         );
         println!(
             "{:>4}  {:>6}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>9}",

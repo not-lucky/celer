@@ -13,14 +13,19 @@ celer-core.workspace = true
 http.workspace = true
 humantime.workspace = true
 hyper.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
 hyper-util.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tower = "0.5"
 
 [lints]
 workspace = true

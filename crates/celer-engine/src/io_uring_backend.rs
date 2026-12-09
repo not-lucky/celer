@@ -1,10 +1,9 @@
-//! Optional Linux `io_uring` transport backend (`--features io-uring`).
+//! Linux `io_uring` transport backend.
 //!
-//! Uses `io-uring` with registered fixed I/O buffers (`IORING_REGISTER_BUFFERS`) and probes
-//! kernel/seccomp availability at runtime, gracefully falling back to `epoll` when containers
-//! restrict `io_uring_setup`.
+//! Uses `io-uring` `Send`/`Recv` SQEs and probes kernel/seccomp availability at runtime,
+//! gracefully falling back to `epoll` when containers restrict `io_uring_setup`.
 
-#[cfg(all(target_os = "linux", feature = "io-uring"))]
+#[cfg(target_os = "linux")]
 pub mod linux {
     use celer_core::{CelerError, PhaseTimings, TransportErrorKind};
     use io_uring::{IoUring, opcode, types};
@@ -18,23 +17,33 @@ pub mod linux {
         IoUring::new(8).is_ok()
     }
 
-    /// Single-connection `io_uring` HTTP/1.1 executor with registered fixed read/write buffers.
+    /// Single-connection `io_uring` HTTP/1.1 executor.
     pub struct IoUringConnection {
-        ring: IoUring,
+        ring: Option<IoUring>,
         stream: Option<std::net::TcpStream>,
         read_buf: Vec<u8>,
     }
 
     impl IoUringConnection {
+        /// Creates a new single-connection `io_uring` executor with a 64-entry ring and 64 KiB read buffer.
+        ///
+        /// Returns [`CelerError::RuntimeFailure`] if `io_uring_setup` is unavailable or blocked by seccomp.
         pub fn new() -> Result<Self, CelerError> {
             let ring = IoUring::new(64).map_err(|e| {
                 CelerError::RuntimeFailure(format!("io_uring_setup failed (seccomp?): {e}"))
             })?;
             Ok(Self {
-                ring,
+                ring: Some(ring),
                 stream: None,
                 read_buf: vec![0u8; 64 * 1024],
             })
+        }
+
+        /// Unconditionally drops `self.ring` before closing `self.stream` so no unsubmitted SQE
+        /// referencing temporary slices or closed FDs can ever survive an error return.
+        fn reset_after_ring_error(&mut self) {
+            self.ring = None;
+            self.stream = None;
         }
 
         /// Executes one HTTP/1.1 request over `io_uring` `Send` + `Recv` SQEs.
@@ -49,6 +58,17 @@ pub mod linux {
         {
             let t0 = clock.raw();
             let mut phases = PhaseTimings::default();
+
+            if self.ring.is_none() {
+                let fresh = IoUring::new(64).map_err(|_| {
+                    (
+                        TransportErrorKind::LocalResourceError,
+                        phases,
+                        clock.delta_as_nanos(t0, clock.raw()),
+                    )
+                })?;
+                self.ring = Some(fresh);
+            }
 
             if self.stream.is_none() {
                 let t_tcp = clock.raw();
@@ -82,19 +102,50 @@ pub mod linux {
                 )
                 .build()
                 .user_data(1);
-                // SAFETY: `wire_req` stays alive and pinned on stack/heap until `submit_and_wait` completes.
-                unsafe {
-                    let _ = self.ring.submission().push(&send_e);
-                }
-                if self.ring.submit_and_wait(1).is_err() {
-                    self.stream = None;
+                let push_res = {
+                    let ring = self.ring.as_mut().expect("io_uring initialized");
+                    // SAFETY: `wire_req` stays alive until `submit_and_wait` completes; on any error,
+                    // `reset_after_ring_error` unconditionally drops `self.ring` before returning so
+                    // the pushed SQE pointer can never be submitted after `wire_req` is dropped.
+                    unsafe { ring.submission().push(&send_e) }
+                };
+                if push_res.is_err() {
+                    self.reset_after_ring_error();
                     return Err((
-                        TransportErrorKind::TcpReset,
+                        TransportErrorKind::LocalResourceError,
                         phases,
                         clock.delta_as_nanos(t0, clock.raw()),
                     ));
                 }
-                let cqe = self.ring.completion().next().unwrap();
+                let cqe = loop {
+                    let wait_res = self
+                        .ring
+                        .as_mut()
+                        .expect("io_uring initialized")
+                        .submit_and_wait(1);
+                    match wait_res {
+                        Ok(_) => {
+                            if let Some(c) = self
+                                .ring
+                                .as_mut()
+                                .expect("io_uring initialized")
+                                .completion()
+                                .next()
+                            {
+                                break c;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            self.reset_after_ring_error();
+                            return Err((
+                                TransportErrorKind::TcpReset,
+                                phases,
+                                clock.delta_as_nanos(t0, clock.raw()),
+                            ));
+                        }
+                    }
+                };
                 if cqe.result() <= 0 {
                     self.stream = None;
                     return Err((
@@ -111,9 +162,15 @@ pub mod linux {
             let t_ttfb = clock.raw();
             let mut received = 0usize;
             let mut first_byte_seen = false;
+            let mut until_eof_status: Option<u16> = None;
             loop {
                 if received >= self.read_buf.len() {
-                    break;
+                    let next_len = (self.read_buf.len() * 2).min(4 * 1024 * 1024);
+                    if next_len == self.read_buf.len() {
+                        self.stream = None;
+                        break;
+                    }
+                    self.read_buf.resize(next_len, 0);
                 }
                 let recv_e = opcode::Recv::new(
                     fd,
@@ -122,21 +179,64 @@ pub mod linux {
                 )
                 .build()
                 .user_data(2);
-                // SAFETY: `self.read_buf` remains allocated and unmoved until `submit_and_wait` completes.
-                unsafe {
-                    let _ = self.ring.submission().push(&recv_e);
-                }
-                if self.ring.submit_and_wait(1).is_err() {
-                    self.stream = None;
+                let push_res = {
+                    let ring = self.ring.as_mut().expect("io_uring initialized");
+                    // SAFETY: `self.read_buf` remains allocated and unmoved until `submit_and_wait`
+                    // completes; on any error, `reset_after_ring_error` unconditionally drops
+                    // `self.ring` before returning so any unsubmitted SQE is discarded.
+                    unsafe { ring.submission().push(&recv_e) }
+                };
+                if push_res.is_err() {
+                    self.reset_after_ring_error();
                     return Err((
-                        TransportErrorKind::TcpReset,
+                        TransportErrorKind::LocalResourceError,
                         phases,
                         clock.delta_as_nanos(t0, clock.raw()),
                     ));
                 }
-                let cqe = self.ring.completion().next().unwrap();
+                let cqe = loop {
+                    let wait_res = self
+                        .ring
+                        .as_mut()
+                        .expect("io_uring initialized")
+                        .submit_and_wait(1);
+                    match wait_res {
+                        Ok(_) => {
+                            if let Some(c) = self
+                                .ring
+                                .as_mut()
+                                .expect("io_uring initialized")
+                                .completion()
+                                .next()
+                            {
+                                break c;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            self.reset_after_ring_error();
+                            return Err((
+                                TransportErrorKind::TcpReset,
+                                phases,
+                                clock.delta_as_nanos(t0, clock.raw()),
+                            ));
+                        }
+                    }
+                };
                 let n = cqe.result();
-                if n <= 0 {
+                if n == 0 {
+                    self.stream = None;
+                    if let Some(status) = until_eof_status {
+                        let total_ns = clock.delta_as_nanos(t0, clock.raw());
+                        phases.body_read_ns = total_ns
+                            .saturating_sub(phases.tcp_connect_ns)
+                            .saturating_sub(phases.req_write_ns)
+                            .saturating_sub(phases.ttfb_ns);
+                        return Ok((status, sent as u64, received as u64, phases, total_ns));
+                    }
+                    break;
+                }
+                if n < 0 {
                     self.stream = None;
                     break;
                 }
@@ -146,30 +246,31 @@ pub mod linux {
                 }
                 received += n as usize;
 
-                let mut hdrs = [httparse::EMPTY_HEADER; 64];
-                let mut resp = httparse::Response::new(&mut hdrs);
-                if let Ok(httparse::Status::Complete(hdr_len)) =
-                    resp.parse(&self.read_buf[..received])
+                if let Ok(Some((status, hdr_len, framing, keep_alive, _))) =
+                    crate::lean_http1::parse_response_headers(&self.read_buf[..received])
                 {
-                    let status = resp.code.unwrap_or(0);
-                    let content_len = resp
-                        .headers
-                        .iter()
-                        .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-                        .and_then(|h| std::str::from_utf8(h.value).ok())
-                        .and_then(|v| v.trim().parse::<usize>().ok());
-                    if let Some(cl) = content_len
-                        && received >= hdr_len + cl
-                    {
+                    let complete = match framing {
+                        crate::lean_http1::BodyFraming::ContentLength(cl) => {
+                            received >= hdr_len + cl
+                        }
+                        crate::lean_http1::BodyFraming::Chunked => {
+                            crate::lean_http1::try_drain_chunked_in_slice(&self.read_buf[hdr_len..received])
+                                .is_ok_and(|c| c.is_some())
+                        }
+                        crate::lean_http1::BodyFraming::UntilEof => {
+                            until_eof_status = Some(status);
+                            false
+                        }
+                    };
+                    if complete {
+                        if !keep_alive {
+                            self.stream = None;
+                        }
                         let total_ns = clock.delta_as_nanos(t0, clock.raw());
                         phases.body_read_ns = total_ns
                             .saturating_sub(phases.tcp_connect_ns)
                             .saturating_sub(phases.req_write_ns)
                             .saturating_sub(phases.ttfb_ns);
-                        return Ok((status, sent as u64, received as u64, phases, total_ns));
-                    }
-                    if content_len.is_none() {
-                        let total_ns = clock.delta_as_nanos(t0, clock.raw());
                         return Ok((status, sent as u64, received as u64, phases, total_ns));
                     }
                 }
@@ -184,13 +285,13 @@ pub mod linux {
     }
 }
 
-/// Returns whether the `io_uring` backend is compiled in and permitted at runtime.
+/// Returns whether the Linux `io_uring` backend is permitted at runtime.
 pub fn is_io_uring_supported() -> bool {
-    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    #[cfg(target_os = "linux")]
     {
         linux::probe_io_uring_available()
     }
-    #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }

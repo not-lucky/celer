@@ -53,6 +53,7 @@ impl McpPolicy {
         Self {
             guardrails: Guardrails {
                 allow_hosts: effective_hosts,
+                deny_all: false,
                 max_rate: Some(max_rate.unwrap_or(2_000.0)),
                 max_concurrency: Some(max_concurrency.unwrap_or(100)),
                 max_requests,
@@ -103,9 +104,16 @@ impl McpServer {
 
     /// Runs the JSON-RPC 2.0 stdio loop until stdin reaches EOF.
     pub async fn serve_stdio(&self) -> Result<(), CelerError> {
-        let stdin = std::io::stdin();
-        let mut stdout = std::io::stdout();
-        for line_res in stdin.lock().lines() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(16);
+        tokio::task::spawn_blocking(move || {
+            let stdin = std::io::stdin();
+            for line_res in stdin.lock().lines() {
+                if tx.blocking_send(line_res).is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(line_res) = rx.recv().await {
             let line = line_res?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -115,12 +123,14 @@ impl McpServer {
                 Ok(v) => v,
                 Err(e) => {
                     let err_resp = jsonrpc_error(Value::Null, -32700, format!("parse error: {e}"));
+                    let mut stdout = std::io::stdout().lock();
                     writeln!(stdout, "{err_resp}")?;
                     stdout.flush()?;
                     continue;
                 }
             };
             if let Some(resp) = self.handle_request(req).await {
+                let mut stdout = std::io::stdout().lock();
                 writeln!(stdout, "{resp}")?;
                 stdout.flush()?;
             }
@@ -254,6 +264,13 @@ impl McpServer {
             .map_err(McpToolError::from_celer)?;
 
         let count = input.count.unwrap_or(3).clamp(1, 20);
+        if let Some(max_req) = self.policy.guardrails.max_requests
+            && count > max_req
+        {
+            return Err(McpToolError::guardrail(format!(
+                "ping probe count {count} exceeds max_requests guardrail {max_req}"
+            )));
+        }
         let headers: Vec<(String, String)> =
             input.headers.unwrap_or_default().into_iter().collect();
         let plan = ScenarioPlan::single_request(
@@ -265,16 +282,25 @@ impl McpServer {
         )
         .map_err(McpToolError::from_celer)?;
 
+        let probe_timeout = self
+            .policy
+            .guardrails
+            .max_duration
+            .map_or(Duration::from_secs(5), |m| m.min(Duration::from_secs(5)));
         let mut cfg = RunConfig {
+            load_model: LoadModel::ClosedLoop {
+                concurrency: 1,
+                think_time: None,
+            },
+            duration: None,
+            max_requests: Some(1),
+            timeout: probe_timeout,
             guardrails: self.policy.guardrails.clone(),
             redact_secrets: true,
             ..Default::default()
         };
         cfg.protocol.http2 = input.http2.unwrap_or(false);
         cfg.protocol.keep_alive = false;
-        cfg.duration = Some(Duration::from_secs(5));
-        cfg.timeout = Duration::from_secs(5);
-        cfg.redact_secrets = true;
 
         let mut probes = Vec::with_capacity(count as usize);
         let mut dns_sum = 0.0;
@@ -285,7 +311,21 @@ impl McpServer {
         let mut body_sum = 0.0;
         let mut ok_count = 0usize;
 
+        let overall_deadline = self
+            .policy
+            .guardrails
+            .max_duration
+            .map(|d| tokio::time::Instant::now() + d);
         for i in 1..=count {
+            if let Some(dl) = overall_deadline {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(McpToolError::guardrail(
+                        "ping probe sequence exceeded MCP max_duration ceiling",
+                    ));
+                }
+                cfg.timeout = rem.min(probe_timeout);
+            }
             let sample = run_single_ping_probe(&cfg, &plan, i)
                 .await
                 .map_err(McpToolError::from_celer)?;
@@ -339,6 +379,10 @@ impl McpServer {
 
         let input: RunToolInput = serde_json::from_value(args)
             .map_err(|e| McpToolError::invalid(format!("invalid arguments: {e}")))?;
+        // Validate report_path before executing traffic so invalid/disallowed paths fail fast.
+        if let Some(ref p) = input.report_path {
+            validate_mcp_relative_path(p, "report_path")?;
+        }
         let (cfg, plan) = self.build_bounded_run(&input)?;
 
         let engine = CelerEngine::new();
@@ -354,7 +398,11 @@ impl McpServer {
         if let Some(ref p) = report_path {
             let bytes = serde_json::to_vec_pretty(&report)
                 .map_err(|e| McpToolError::runtime(format!("serialize report: {e}")))?;
-            std::fs::write(p, bytes).map_err(|e| McpToolError::runtime(e.to_string()))?;
+            let path_owned = p.clone();
+            tokio::task::spawn_blocking(move || std::fs::write(&path_owned, bytes))
+                .await
+                .map_err(|e| McpToolError::runtime(format!("report write task failed: {e}")))?
+                .map_err(|e| McpToolError::runtime(e.to_string()))?;
         }
         let history_id = if let Ok(store) = self.policy.open_history()
             && let Ok(entry) = store.save_run(&report, None)
@@ -400,7 +448,6 @@ impl McpServer {
             redact_secrets: true,
             ..Default::default()
         };
-        cfg.redact_secrets = true;
         for expr in input.fail_if.unwrap_or_default() {
             cfg.thresholds
                 .push(ThresholdRule::parse(&expr).map_err(McpToolError::from_celer)?);
@@ -411,9 +458,32 @@ impl McpServer {
                 .map_err(|e| McpToolError::invalid(format!("invalid step_duration: {e}")))?,
             None => Duration::from_secs(2),
         };
+        if step_duration.is_zero() {
+            return Err(McpToolError::invalid("step_duration must be > 0"));
+        }
+        if let Some(max_dur) = self.policy.guardrails.max_duration
+            && step_duration > max_dur
+        {
+            return Err(McpToolError::guardrail(format!(
+                "step_duration {step_duration:?} exceeds MCP startup ceiling {max_dur:?}"
+            )));
+        }
+        let start_rps = input.start_rps.unwrap_or(50.0);
+        let step_rps = input.step_rps.unwrap_or(50.0);
+        if !start_rps.is_finite() || start_rps <= 0.0 || !step_rps.is_finite() || step_rps <= 0.0 {
+            return Err(McpToolError::invalid("start_rps and step_rps must be finite and > 0"));
+        }
         let max_rps = input
             .max_rps
             .unwrap_or_else(|| self.policy.guardrails.max_rate.unwrap_or(1000.0));
+        if !max_rps.is_finite() || max_rps <= 0.0 {
+            return Err(McpToolError::invalid("max_rps must be finite and > 0"));
+        }
+        if start_rps > max_rps {
+            return Err(McpToolError::invalid(format!(
+                "start_rps ({start_rps}) must be <= max_rps ({max_rps})"
+            )));
+        }
         if let Some(ceiling) = self.policy.guardrails.max_rate
             && max_rps > ceiling
         {
@@ -421,15 +491,34 @@ impl McpServer {
                 "max_rps {max_rps} exceeds MCP startup ceiling {ceiling}"
             )));
         }
+        let refine = input.refine.unwrap_or(true);
+        let max_refine_steps: usize = if refine { 4 } else { 0 };
+        if let Some(max_dur) = self.policy.guardrails.max_duration {
+            // Match `run_capacity_ramp` step increment (`step_rps.max(1.0)`) and `+ 1e-6` boundary tolerance.
+            let eff_step = step_rps.max(1.0);
+            let discover_steps = ((((max_rps - start_rps) + 1e-6) / eff_step)
+                .floor()
+                .max(0.0) as u64)
+                .saturating_add(1);
+            let total_steps = discover_steps.saturating_add(max_refine_steps as u64);
+            let total_est = u32::try_from(total_steps)
+                .ok()
+                .and_then(|s| step_duration.checked_mul(s));
+            if total_est.is_none_or(|d| d > max_dur) {
+                return Err(McpToolError::guardrail(format!(
+                    "estimated ramp duration ({total_steps} steps x {step_duration:?}) exceeds MCP startup ceiling {max_dur:?}"
+                )));
+            }
+        }
 
         let opts = RampOptions {
-            start_rps: input.start_rps.unwrap_or(50.0),
-            step_rps: input.step_rps.unwrap_or(50.0),
+            start_rps,
+            step_rps,
             factor: None,
             step_duration,
             max_rps,
-            refine: input.refine.unwrap_or(true),
-            max_refine_steps: 4,
+            refine,
+            max_refine_steps,
         };
 
         let report = run_capacity_ramp(&cfg, &plan, &opts, CancellationToken::new())
@@ -497,10 +586,9 @@ impl McpServer {
     ) -> Result<(RunConfig, ScenarioPlan), McpToolError> {
         let mut cfg = RunConfig {
             guardrails: self.policy.guardrails.clone(),
-            redact_secrets: true,
+            redact_secrets: true, // ALWAYS forced on in MCP mode
             ..Default::default()
         };
-        cfg.redact_secrets = true; // ALWAYS forced on in MCP mode
         cfg.protocol.http2 = input.http2.unwrap_or(false);
 
         if let Some(ref w) = input.warmup {
@@ -538,9 +626,13 @@ impl McpServer {
         }
 
         let plan = if let Some(ref yaml) = input.scenario_yaml {
-            parse_yaml_workflow(yaml, None, cfg.protocol.keep_alive)
+            let plan = parse_yaml_workflow(yaml, None, cfg.protocol.keep_alive)
                 .map_err(McpToolError::from_celer)?
-                .plan
+                .plan;
+            for feeder in &plan.feeders {
+                validate_mcp_relative_path(&feeder.path, "scenario feeder path")?;
+            }
+            plan
         } else {
             let raw_url = input.url.as_deref().ok_or_else(|| {
                 McpToolError::invalid("either 'url' or 'scenario_yaml' must be provided")
@@ -785,4 +877,64 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+/// Validates that an MCP file path (`report_path` or YAML feeder path) is a safe relative path
+/// confined within the current working directory, rejecting `..`, root/prefix components, and
+/// symlinks pointing outside the workspace.
+fn validate_mcp_relative_path(raw: &str, field_name: &str) -> Result<(), McpToolError> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(McpToolError::invalid(format!(
+            "{field_name} must be a non-empty valid path"
+        )));
+    }
+    let path = std::path::Path::new(raw);
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(McpToolError::guardrail(format!(
+                    "{field_name} must not contain '..' path traversal components"
+                )));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(McpToolError::guardrail(format!(
+                    "{field_name} must be a relative path (absolute paths are not permitted)"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    // Reject direct symlink targets and verify the nearest existing ancestor stays within cwd.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(McpToolError::guardrail(format!(
+            "{field_name} must not reference a symlink"
+        )));
+    }
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| McpToolError::runtime(format!("failed to resolve working directory: {e}")))?;
+    let mut ancestor = path;
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(p) if !p.as_os_str().is_empty() => ancestor = p,
+            _ => {
+                ancestor = std::path::Path::new(".");
+                break;
+            }
+        }
+    }
+    let canonical_ancestor = std::fs::canonicalize(ancestor).map_err(|e| {
+        McpToolError::guardrail(format!(
+            "failed to canonicalize ancestor for {field_name}: {e}"
+        ))
+    })?;
+    if !canonical_ancestor.starts_with(&cwd) {
+        return Err(McpToolError::guardrail(format!(
+            "{field_name} resolves outside the current working directory"
+        )));
+    }
+    Ok(())
 }

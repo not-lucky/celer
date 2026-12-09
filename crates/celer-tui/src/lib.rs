@@ -78,7 +78,17 @@ pub fn run_tui_loop(
     cancel: CancellationToken,
     done: CancellationToken,
 ) -> Result<(), CelerError> {
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+            let mut out = std::io::stdout();
+            let _ = crossterm::execute!(out, LeaveAlternateScreen);
+        }
+    }
+
     enable_raw_mode()?;
+    let _guard = RawModeGuard;
     let mut stdout = std::io::stdout();
     crossterm::execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
@@ -101,8 +111,6 @@ pub fn run_tui_loop(
         Ok(())
     })();
 
-    let _ = disable_raw_mode();
-    let _ = crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
     res
 }

@@ -80,13 +80,15 @@ impl<W: Write> SampleStreamWriter<W> {
             StreamEncoding::Bin => {
                 let mut buf = std::mem::take(&mut self.scratch);
                 buf.clear();
+                buf.extend_from_slice(&[0u8; 4]);
                 self.scratch = postcard::to_extend(sample, buf).map_err(|e| {
                     CelerError::RuntimeFailure(format!("failed to encode sample: {e}"))
                 })?;
-                let len = u32::try_from(self.scratch.len()).map_err(|_| {
+                let payload_len = self.scratch.len() - 4;
+                let len = u32::try_from(payload_len).map_err(|_| {
                     CelerError::RuntimeFailure("sample frame exceeds u32::MAX".into())
                 })?;
-                self.writer.write_all(&len.to_le_bytes())?;
+                self.scratch[..4].copy_from_slice(&len.to_le_bytes());
                 self.writer.write_all(&self.scratch)?;
             }
             StreamEncoding::Ndjson => {
@@ -188,7 +190,9 @@ fn read_ndjson_stream<R: Read>(reader: R) -> Result<DecodedStream, CelerError> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(NdjsonRecord::Header(h)) = serde_json::from_str::<NdjsonRecord>(trimmed) {
+        if header.is_none()
+            && let Ok(NdjsonRecord::Header(h)) = serde_json::from_str::<NdjsonRecord>(trimmed)
+        {
             header = Some(h);
             continue;
         }

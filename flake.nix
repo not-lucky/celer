@@ -12,7 +12,7 @@
         pkgs = import nixpkgs { inherit system; };
       in
       {
-        devShells = {
+        devShells = rec {
           # Default development shell for building and testing Celer
           default = pkgs.mkShell {
             name = "celer-dev";
@@ -26,6 +26,28 @@
             ];
             shellHook = ''
               echo "Celer dev shell ready (rustc $(rustc --version | awk '{print $2}'))"
+            '';
+          };
+
+          # Benchmark shell extending default with comparable HTTP load generators
+          bench = pkgs.mkShell {
+            name = "celer-bench";
+            inputsFrom = [ default ];
+            packages = with pkgs; [
+              oha
+              wrk
+              wrk2
+              vegeta
+              bombardier
+              plow
+              hey
+              k6
+              nghttp2
+              openssl
+              python3
+            ];
+            shellHook = ''
+              echo "Celer bench shell ready (celer + oha, wrk, wrk2, vegeta, bombardier, plow, hey, k6, h2load)"
             '';
           };
         };

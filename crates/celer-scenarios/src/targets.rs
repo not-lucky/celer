@@ -44,6 +44,7 @@ pub fn parse_vegeta_targets<R: Read>(
                     name,
                     method: m.as_str().to_string(),
                     url: u,
+                    url_template: None,
                     headers: hdrs,
                     body: b,
                     compiled: CompiledRequest::StaticWire(wire),
@@ -130,6 +131,7 @@ pub fn parse_vegeta_targets<R: Read>(
         feeders: Vec::new(),
         scenarios,
         replay_schedule: None,
+        lua_script: None,
     })
 }
 
@@ -172,6 +174,7 @@ pub fn parse_siege_urls<R: Read>(
                         name,
                         method: "GET".to_string(),
                         url: u,
+                        url_template: None,
                         headers: Vec::new(),
                         body: Bytes::new(),
                         compiled: CompiledRequest::StaticWire(wire),
@@ -187,6 +190,7 @@ pub fn parse_siege_urls<R: Read>(
                 feeders: Vec::new(),
                 scenarios,
                 replay_schedule: None,
+        lua_script: None,
             })
         }
         UrlOrder::Sequential => {
@@ -199,6 +203,7 @@ pub fn parse_siege_urls<R: Read>(
                     name,
                     method: "GET".to_string(),
                     url: u,
+                    url_template: None,
                     headers: Vec::new(),
                     body: Bytes::new(),
                     compiled: CompiledRequest::StaticWire(wire),
@@ -217,6 +222,7 @@ pub fn parse_siege_urls<R: Read>(
                     steps,
                 }],
                 replay_schedule: None,
+        lua_script: None,
             })
         }
     }

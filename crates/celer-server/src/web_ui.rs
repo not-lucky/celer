@@ -12,7 +12,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// Embedded offline-first HTML/CSS/JS live dashboard (zero external CDN calls).
@@ -158,7 +157,8 @@ dz.addEventListener('drop', async e => {
       ['p99 (ms)', a.data.latency.raw.p99_ms, b.data.latency.raw.p99_ms],
       ['Error %', a.data.throughput.error_rate * 100, b.data.throughput.error_rate * 100],
     ];
-    let html = `<table><thead><tr><th>Metric</th><th class="num">${a.name}</th><th class="num">${b.name}</th><th class="num">Delta %</th></tr></thead><tbody>`;
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    let html = `<table><thead><tr><th>Metric</th><th class="num">${esc(a.name)}</th><th class="num">${esc(b.name)}</th><th class="num">Delta %</th></tr></thead><tbody>`;
     for (const [m, va, vb] of rows) {
       const pct = va ? (((vb - va) / va) * 100).toFixed(2) + '%' : 'n/a';
       html += `<tr><td>${m}</td><td class="num">${va.toFixed(3)}</td><td class="num">${vb.toFixed(3)}</td><td class="num">${pct}</td></tr>`;
@@ -176,18 +176,24 @@ dz.addEventListener('drop', async e => {
 #[derive(Clone)]
 pub struct WebUiHub {
     latest: Arc<RwLock<LiveSnapshot>>,
-    tx: broadcast::Sender<LiveSnapshot>,
+    latest_json: Arc<RwLock<String>>,
     control: LiveControl,
     guardrails: Guardrails,
     allow_control: bool,
 }
 
 impl WebUiHub {
+    /// Creates a new live Web UI hub initialized with a default snapshot and cached JSON payload.
+    ///
+    /// Live load scaling via `/api/control` is permitted only when `allow_control` is `true`, and
+    /// is always clamped against `guardrails`.
     pub fn new(control: LiveControl, guardrails: Guardrails, allow_control: bool) -> Self {
-        let (tx, _) = broadcast::channel(64);
+        let default_snap = LiveSnapshot::default();
+        let default_json =
+            serde_json::to_string(&default_snap).unwrap_or_else(|_| "{}".to_string());
         Self {
-            latest: Arc::new(RwLock::new(LiveSnapshot::default())),
-            tx,
+            latest: Arc::new(RwLock::new(default_snap)),
+            latest_json: Arc::new(RwLock::new(default_json)),
             control,
             guardrails,
             allow_control,
@@ -230,7 +236,11 @@ impl MetricsSink for WebUiHub {
         if let Ok(mut guard) = self.latest.write() {
             *guard = snapshot.clone();
         }
-        let _ = self.tx.send(snapshot.clone());
+        if let Ok(serialized) = serde_json::to_string(snapshot)
+            && let Ok(mut jguard) = self.latest_json.write()
+        {
+            *jguard = serialized;
+        }
     }
 
     fn on_sample(&self, _sample: &RequestSample) {}
@@ -249,24 +259,18 @@ async fn ws_metrics_handler(
 }
 
 async fn handle_ws_client(mut socket: WebSocket, hub: WebUiHub) {
-    let mut rx = hub.tx.subscribe();
     let mut tick = tokio::time::interval(Duration::from_millis(250)); // 4 Hz cadence (see ADR 0010)
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let snap = hub.latest.read().map(|g| g.clone()).unwrap_or_default();
-                if let Ok(text) = serde_json::to_string(&snap)
-                    && socket.send(Message::Text(text)).await.is_err()
-                {
-                    break;
-                }
-            }
-            Ok(snap) = rx.recv() => {
-                if let Ok(text) = serde_json::to_string(&snap)
-                    && socket.send(Message::Text(text)).await.is_err()
-                {
+                let text = hub
+                    .latest_json
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "{}".to_string());
+                if socket.send(Message::Text(text)).await.is_err() {
                     break;
                 }
             }

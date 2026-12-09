@@ -78,7 +78,7 @@ impl HistoryStore {
         let bytes = serde_json::to_vec_pretty(idx).map_err(|e| {
             CelerError::RuntimeFailure(format!("failed to serialize history index: {e}"))
         })?;
-        std::fs::write(self.index_path(), bytes)?;
+        atomic_write_file(&self.index_path(), &bytes)?;
         Ok(())
     }
 
@@ -99,7 +99,7 @@ impl HistoryStore {
         let bytes = serde_json::to_vec_pretty(report).map_err(|e| {
             CelerError::RuntimeFailure(format!("failed to serialize run report: {e}"))
         })?;
-        std::fs::write(&file_path, bytes)?;
+        atomic_write_file(&file_path, &bytes)?;
 
         let primary = report
             .latency
@@ -283,4 +283,18 @@ fn resolve_entry_id(entries: &[HistoryEntry], reference: &str) -> Result<u64, Ce
     Err(CelerError::ParseError(format!(
         "unrecognized history reference '{reference}'"
     )))
+}
+
+static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `dest` via a unique sibling temp file and rename.
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), CelerError> {
+    let seq = TMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }

@@ -234,19 +234,21 @@ fn check_io_uring_availability() -> DoctorCheck {
             .filter_map(|s| s.parse().ok())
             .collect();
         let kernel_ok = parts.len() == 2 && (parts[0] > 5 || (parts[0] == 5 && parts[1] >= 10));
+        let runtime_ok = celer_engine::io_uring_backend::is_io_uring_supported();
+        let ok = kernel_ok && runtime_ok;
         DoctorCheck {
             name: "Linux io_uring Readiness".into(),
-            status: if kernel_ok {
+            status: if ok {
                 CheckStatus::Pass
             } else {
                 CheckStatus::Warn
             },
-            current: format!("kernel {release}"),
-            target: "Linux >= 5.10".into(),
-            remediation: if kernel_ok {
+            current: format!("kernel {release}, probe={runtime_ok}"),
+            target: "Linux >= 5.10 with io_uring_setup permitted".into(),
+            remediation: if ok {
                 None
             } else {
-                Some("Upgrade kernel to >= 5.10 for Phase 3 --worker-model io-uring".into())
+                Some("Ensure kernel >= 5.10 and seccomp allows io_uring_setup".into())
             },
         }
     }

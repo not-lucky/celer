@@ -20,19 +20,15 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Optional transport/scripting backends are opt-in per crate so that
-# `cargo build -p celer-cli --no-default-features` really drops them. Cargo only honours a
-# member-level `default-features = false` when the workspace declaration also sets it, so the
-# key must live here; each consumer re-enables what it needs through its own feature flags.
 celer-core = { path = "crates/celer-core" }
 celer-metrics = { path = "crates/celer-metrics" }
-celer-scenarios = { path = "crates/celer-scenarios", default-features = false }
-celer-engine = { path = "crates/celer-engine", default-features = false }
+celer-scenarios = { path = "crates/celer-scenarios" }
+celer-engine = { path = "crates/celer-engine" }
 celer-server = { path = "crates/celer-server" }
 celer-report = { path = "crates/celer-report" }
 celer-tui = { path = "crates/celer-tui" }
-celer-cluster = { path = "crates/celer-cluster", default-features = false }
-celer-mcp = { path = "crates/celer-mcp", default-features = false }
+celer-cluster = { path = "crates/celer-cluster" }
+celer-mcp = { path = "crates/celer-mcp" }
 
 arc-swap = "1"
 async-trait = "0.1"
@@ -167,4 +163,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.celer-server]
+opt-level = 3
+
+[profile.release.package.hyper-util]
+opt-level = 3
+
+[profile.release.package.http]
+opt-level = 3
+
+[profile.release.package.http-body-util]
 opt-level = 3

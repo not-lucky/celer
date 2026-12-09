@@ -98,6 +98,7 @@ pub fn parse_access_log<R: Read>(
             name: format!("replay_{}_{}", idx + 1, method_str),
             method: method_str.clone(),
             url: full_url.clone(),
+            url_template: None,
             headers: Vec::new(),
             body: Bytes::new(),
             compiled: CompiledRequest::StaticWire(wire),
@@ -123,6 +124,7 @@ pub fn parse_access_log<R: Read>(
             steps,
         }],
         replay_schedule: Some(ReplayPlan { speed, entry_count }),
+        lua_script: None,
     };
 
     Ok(ParsedReplay {

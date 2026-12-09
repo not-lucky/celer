@@ -1,5 +1,3 @@
-#![cfg(feature = "lua")]
-
 use celer_scenarios::lua_script::vm::LuaWorkerVm;
 
 #[test]

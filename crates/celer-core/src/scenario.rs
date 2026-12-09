@@ -12,6 +12,8 @@ pub struct ScenarioPlan {
     pub feeders: Vec<DataFeeder>,
     pub scenarios: Vec<WeightedScenario>,
     pub replay_schedule: Option<ReplayPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lua_script: Option<String>,
 }
 
 impl ScenarioPlan {
@@ -32,6 +34,7 @@ impl ScenarioPlan {
             name: format!("{} {}", method.as_str(), path_and_query),
             method: method.as_str().to_string(),
             url: url.clone(),
+            url_template: None,
             headers,
             body,
             compiled: CompiledRequest::StaticWire(wire),
@@ -49,6 +52,7 @@ impl ScenarioPlan {
                 steps: vec![step],
             }],
             replay_schedule: None,
+            lua_script: None,
         })
     }
 
@@ -57,10 +61,12 @@ impl ScenarioPlan {
     pub fn is_static_fast_path_eligible(&self) -> bool {
         !self.scenarios.is_empty()
             && self.replay_schedule.is_none()
+            && self.lua_script.is_none()
             && self.scenarios.iter().all(|s| {
                 !s.steps.is_empty()
                     && s.steps.iter().all(|step| {
                         matches!(step.compiled, CompiledRequest::StaticWire(_))
+                            && step.think_time.is_none()
                             && step.captures.is_empty()
                             && step.assertions.is_empty()
                     })
@@ -91,6 +97,9 @@ pub struct ScenarioStep {
     pub name: String,
     pub method: String,
     pub url: Url,
+    /// Original URL template containing `{{...}}` placeholders before guardrail sanitization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_template: Option<String>,
     pub headers: Vec<(String, String)>,
     #[serde(skip)]
     pub body: Bytes,
@@ -176,28 +185,17 @@ pub fn build_http1_wire_request(
         CelerError::InvalidConfig(format!("target URL '{url}' is missing a hostname"))
     })?;
 
-    let path_and_query = match url.query() {
-        Some(q) => format!("{}?{q}", url.path()),
-        None => {
-            if url.path().is_empty() {
-                "/".to_string()
-            } else {
-                url.path().to_string()
-            }
-        }
-    };
-
-    let host_header = match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
-    };
+    let path = if url.path().is_empty() { "/" } else { url.path() };
+    let query = url.query();
 
     let mut has_host = false;
     let mut has_connection = false;
     let mut has_content_length = false;
     let mut has_user_agent = false;
+    let mut extra_hdr_bytes = 0usize;
 
-    for (k, _) in headers {
+    for (k, v) in headers {
+        extra_hdr_bytes += k.len() + v.len() + 4;
         if k.eq_ignore_ascii_case("host") {
             has_host = true;
         } else if k.eq_ignore_ascii_case("connection") {
@@ -209,15 +207,24 @@ pub fn build_http1_wire_request(
         }
     }
 
-    let mut buf = BytesMut::with_capacity(256 + body.len());
+    let cap = 128 + path.len() + query.map_or(0, |q| q.len() + 1) + host.len() + extra_hdr_bytes + body.len();
+    let mut buf = BytesMut::with_capacity(cap);
     buf.put_slice(method.as_str().as_bytes());
     buf.put_slice(b" ");
-    buf.put_slice(path_and_query.as_bytes());
+    buf.put_slice(path.as_bytes());
+    if let Some(q) = query {
+        buf.put_u8(b'?');
+        buf.put_slice(q.as_bytes());
+    }
     buf.put_slice(b" HTTP/1.1\r\n");
 
     if !has_host {
         buf.put_slice(b"Host: ");
-        buf.put_slice(host_header.as_bytes());
+        buf.put_slice(host.as_bytes());
+        if let Some(port) = url.port() {
+            buf.put_u8(b':');
+            put_usize_ascii(port as usize, &mut buf);
+        }
         buf.put_slice(b"\r\n");
     }
 
@@ -235,9 +242,13 @@ pub fn build_http1_wire_request(
         }
     }
 
-    if !body.is_empty() && !has_content_length {
+    let needs_zero_cl = matches!(
+        *method,
+        http::Method::POST | http::Method::PUT | http::Method::PATCH
+    );
+    if (!body.is_empty() || needs_zero_cl) && !has_content_length {
         buf.put_slice(b"Content-Length: ");
-        buf.put_slice(body.len().to_string().as_bytes());
+        put_usize_ascii(body.len(), &mut buf);
         buf.put_slice(b"\r\n");
     }
 
@@ -252,4 +263,19 @@ pub fn build_http1_wire_request(
     buf.put_slice(body);
 
     Ok(buf.freeze())
+}
+
+#[inline]
+fn put_usize_ascii(mut n: usize, buf: &mut BytesMut) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.put_slice(&tmp[i..]);
 }

@@ -6,18 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "Distributed coordinator/worker control plane, topology-aware partitioning, start barrier, live scaling, and lossless V2 histogram merge for Celer"
 
-[features]
-default = ["io-uring", "http3"]
-io-uring = ["celer-engine/io-uring"]
-http3 = ["celer-engine/http3"]
-
 [dependencies]
 celer-core.workspace = true
 celer-engine.workspace = true
 celer-metrics.workspace = true
 chrono.workspace = true
 core_affinity.workspace = true
-hdrhistogram.workspace = true
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true

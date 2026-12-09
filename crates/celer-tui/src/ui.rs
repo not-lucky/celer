@@ -76,7 +76,7 @@ fn draw_header(frame: &mut Frame, app: &TuiApp, area: Rect, mono: bool) {
         ),
         Span::raw(format!(
             "| {} {} [{} | {}] | ",
-            app.cfg.method, app.cfg.target_url, app.cfg.protocol, app.cfg.engine_label
+            app.cfg.method, app.redacted_url(), app.cfg.protocol, app.cfg.engine_label
         )),
         health,
     ]);
@@ -408,7 +408,11 @@ fn draw_inspector(frame: &mut Frame, app: &TuiApp, area: Rect, mono: bool) {
         Row::new(["ID", "Status", "Latency", "TTFB", "Error", "Target"]).style(accent_style(mono)),
     )
     .block(Block::default().title(title).borders(Borders::ALL));
-    frame.render_widget(table, area);
+    let mut state = ratatui::widgets::TableState::default();
+    if !app.inspector.is_empty() {
+        state.select(Some(app.inspector_selected.min(app.inspector.len() - 1)));
+    }
+    frame.render_stateful_widget(table, area, &mut state);
 }
 
 fn draw_footer(frame: &mut Frame, app: &TuiApp, area: Rect, mono: bool) {

@@ -482,7 +482,7 @@ pub fn run_epoll_http1_worker(
         }
 
         let wait_ms: i32 = if stopping { 1 } else { 2 };
-        // SAFETY: `epfd` is valid and `events` has `EPOLL_BATCH_SIZE` elements.
+        // SAFETY: `epfd` is valid and `events` has `events.len()` elements.
         let n_events =
             unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, wait_ms) };
         if n_events < 0 {
@@ -1074,12 +1074,15 @@ fn handle_connecting(
 
     let wire = req_wire_slice(cfg, req_idx as usize, in_flight as usize);
     let write_start_raw = if sample_phases { now } else { 0 };
+    if !warmup_active {
+        metrics.write_attempts += 1;
+    }
     // SAFETY: `fd` is valid and `wire` is a valid byte slice.
     let w = unsafe { libc::write(fd, wire.as_ptr().cast::<libc::c_void>(), wire.len()) };
     if w == wire.len() as isize {
         let t_after_write = if sample_phases {
             let t = clock.raw();
-            cold.phases.req_write_ns = clock.delta_as_nanos(cold.phase_ts_raw, t);
+            cold.phases.req_write_ns = clock.delta_as_nanos(write_start_raw, t);
             t
         } else {
             0
@@ -2424,6 +2427,7 @@ fn handle_spilled_read(
 
     let single_req_bytes = cfg.wire_reqs[req_idx as usize].len() as u64;
     let mut first_byte_raw = cold.body_cont.first_byte_raw;
+    let mut peer_eof = false;
 
     if do_read {
         // SAFETY: `fd` is valid and `shared_buf` is writable.
@@ -2439,18 +2443,22 @@ fn handle_spilled_read(
             if err.kind() == std::io::ErrorKind::WouldBlock
                 || err.kind() == std::io::ErrorKind::Interrupted
             {
-                cold.body_cont.first_byte_raw = first_byte_raw;
-                slot.state = ConnState::Reading {
-                    fd,
-                    req_idx,
-                    in_flight,
-                    total_batch,
-                    start_raw,
-                    sample_phases,
-                    body: ReadBodyState::Spilled,
-                };
-                return ReadStep::StillReading;
-            }
+                // If pipelined bytes are already buffered in `spill_buf`, fall through and parse them
+                // instead of returning `StillReading` (which would deadlock waiting for more EPOLLIN).
+                if cold.spill_consumed >= cold.spill_filled {
+                    cold.body_cont.first_byte_raw = first_byte_raw;
+                    slot.state = ConnState::Reading {
+                        fd,
+                        req_idx,
+                        in_flight,
+                        total_batch,
+                        start_raw,
+                        sample_phases,
+                        body: ReadBodyState::Spilled,
+                    };
+                    return ReadStep::StillReading;
+                }
+            } else {
             // SAFETY: `fd` is owned by this slot.
             unsafe {
                 libc::close(fd);
@@ -2470,34 +2478,40 @@ fn handle_spilled_read(
             }
             slot.state = ConnState::Idle;
             return ReadStep::ClosedOrFailed;
-        }
-        if n_raw == 0 {
-            // SAFETY: `fd` is owned by this slot.
-            unsafe {
-                libc::close(fd);
             }
-            slot.clear_spill(cold);
-            if !warmup_active {
-                metrics.record_error(
-                    req_id,
-                    TransportErrorKind::TcpReset,
-                    clock.delta_as_nanos(start_raw, clock.raw()),
-                    if sample_phases || slot.first_req_on_conn {
-                        &cold.phases
-                    } else {
-                        &REUSED_ZERO_PHASES
-                    },
-                );
+        } else if n_raw == 0 {
+            if cold.spill_consumed < cold.spill_filled {
+                // Drain any already-buffered pipelined responses before closing on EOF.
+                peer_eof = true;
+            } else {
+                // SAFETY: `fd` is owned by this slot.
+                unsafe {
+                    libc::close(fd);
+                }
+                slot.clear_spill(cold);
+                if !warmup_active {
+                    metrics.record_error(
+                        req_id,
+                        TransportErrorKind::TcpReset,
+                        clock.delta_as_nanos(start_raw, clock.raw()),
+                        if sample_phases || slot.first_req_on_conn {
+                            &cold.phases
+                        } else {
+                            &REUSED_ZERO_PHASES
+                        },
+                    );
+                }
+                slot.state = ConnState::Idle;
+                return ReadStep::ClosedOrFailed;
             }
-            slot.state = ConnState::Idle;
-            return ReadStep::ClosedOrFailed;
+        } else {
+            if first_byte_raw.is_none() && sample_phases {
+                let now = clock.raw();
+                first_byte_raw = Some(now);
+                cold.phases.ttfb_ns = clock.delta_as_nanos(cold.phase_ts_raw, now);
+            }
+            slot.spill_append(cold, &shared_buf[..n_raw as usize]);
         }
-        if first_byte_raw.is_none() && sample_phases {
-            let now = clock.raw();
-            first_byte_raw = Some(now);
-            cold.phases.ttfb_ns = clock.delta_as_nanos(cold.phase_ts_raw, now);
-        }
-        slot.spill_append(cold, &shared_buf[..n_raw as usize]);
     }
 
     while cold.spill_consumed < cold.spill_filled && in_flight > 0 {
@@ -2610,7 +2624,7 @@ fn handle_spilled_read(
                         slot.clear_spill(cold);
                     }
                     in_flight -= 1;
-                    if !reuse {
+                    if !reuse || (peer_eof && in_flight == 0) {
                         // SAFETY: `fd` is owned by this slot.
                         unsafe {
                             libc::close(fd);
@@ -2622,6 +2636,27 @@ fn handle_spilled_read(
                     if in_flight == 0 {
                         return ReadStep::BatchCompleteKeepAlive { fd, end_raw };
                     }
+                } else if peer_eof {
+                    // Peer closed before sending the declared Content-Length bytes.
+                    // SAFETY: `fd` is owned by this slot.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    slot.clear_spill(cold);
+                    if !warmup_active {
+                        metrics.record_error(
+                            req_id,
+                            TransportErrorKind::TcpReset,
+                            clock.delta_as_nanos(start_raw, clock.raw()),
+                            if sample_phases || slot.first_req_on_conn {
+                                &cold.phases
+                            } else {
+                                &REUSED_ZERO_PHASES
+                            },
+                        );
+                    }
+                    slot.state = ConnState::Idle;
+                    return ReadStep::ClosedOrFailed;
                 } else {
                     let gzip = if decompress_body && len > 0 {
                         let mut dec = Box::new(GzDecoder::new(CountingSink(0)));
@@ -2707,7 +2742,7 @@ fn handle_spilled_read(
                             slot.clear_spill(cold);
                         }
                         in_flight -= 1;
-                        if !reuse {
+                        if !reuse || (peer_eof && in_flight == 0) {
                             // SAFETY: `fd` is owned by this slot.
                             unsafe {
                                 libc::close(fd);
@@ -2747,6 +2782,60 @@ fn handle_spilled_read(
                 }
             }
             BodyFraming::UntilEof => {
+                if peer_eof {
+                    let avail = &slice[header_len..];
+                    if decompress_body && !avail.is_empty()
+                        && let Err(kind) = decompress_gzip_slice(avail)
+                    {
+                        // SAFETY: `fd` is owned by this slot.
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        slot.clear_spill(cold);
+                        if !warmup_active {
+                            metrics.record_error(
+                                req_id,
+                                kind,
+                                clock.delta_as_nanos(start_raw, clock.raw()),
+                                if sample_phases || slot.first_req_on_conn {
+                                    &cold.phases
+                                } else {
+                                    &REUSED_ZERO_PHASES
+                                },
+                            );
+                        }
+                        slot.state = ConnState::Idle;
+                        return ReadStep::ClosedOrFailed;
+                    }
+                    let end_raw = clock.raw();
+                    if let Some(fb) = first_byte_raw {
+                        cold.phases.body_read_ns = clock.delta_as_nanos(fb, end_raw);
+                    }
+                    if !warmup_active {
+                        metrics.record_success(
+                            status_code,
+                            clock.delta_as_nanos(start_raw, end_raw),
+                            None,
+                            None,
+                            if sample_phases || slot.first_req_on_conn {
+                                &cold.phases
+                            } else {
+                                &REUSED_ZERO_PHASES
+                            },
+                            single_req_bytes,
+                            slice.len() as u64,
+                            elapsed_s,
+                            sample_phases,
+                        );
+                    }
+                    // SAFETY: `fd` is owned by this slot.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    slot.clear_spill(cold);
+                    slot.state = ConnState::Idle;
+                    return ReadStep::ClosedOrFailed;
+                }
                 let gzip = if decompress_body {
                     let mut dec = Box::new(GzDecoder::new(CountingSink(0)));
                     let avail = &slice[header_len..];
@@ -2798,6 +2887,29 @@ fn handle_spilled_read(
                 return ReadStep::StillReading;
             }
         }
+    }
+
+    if peer_eof {
+        // Peer closed before all in-flight pipelined responses completed.
+        // SAFETY: `fd` is owned by this slot.
+        unsafe {
+            libc::close(fd);
+        }
+        slot.clear_spill(cold);
+        if !warmup_active {
+            metrics.record_error(
+                req_id,
+                TransportErrorKind::TcpReset,
+                clock.delta_as_nanos(start_raw, clock.raw()),
+                if sample_phases || slot.first_req_on_conn {
+                    &cold.phases
+                } else {
+                    &REUSED_ZERO_PHASES
+                },
+            );
+        }
+        slot.state = ConnState::Idle;
+        return ReadStep::ClosedOrFailed;
     }
 
     cold.body_cont.first_byte_raw = first_byte_raw;

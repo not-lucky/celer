@@ -37,7 +37,6 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -126,11 +125,15 @@ fn main() -> ExitCode {
                     listen: srv_args.listen,
                     max_response_bytes: srv_args.max_response_bytes,
                     so_reuseport: srv_args.so_reuseport,
-                    http2: srv_args.http2,
+                    http2: srv_args.http2 && !srv_args.no_http2,
+                    tls_cert: srv_args.tls_cert,
+                    tls_key: srv_args.tls_key,
+                    http3: srv_args.http3,
                 };
+                let scheme = if cfg.tls_cert.is_some() { "https" } else { "http" };
                 eprintln!(
-                    "celer server listening on http://{} (http2={}, max_response_bytes={})",
-                    cfg.listen, cfg.http2, cfg.max_response_bytes
+                    "celer server listening on {scheme}://{} (http2={}, http3={}, max_response_bytes={})",
+                    cfg.listen, cfg.http2, cfg.http3, cfg.max_response_bytes
                 );
                 celer_server::serve(cfg, cancel).await.map(|()| EXIT_OK)
             }
@@ -224,7 +227,9 @@ async fn execute_run(args: &RunArgs, cancel: CancellationToken) -> Result<i32, C
             method: step.method.clone(),
             target_url: redact_url(&step.url, config.redact_secrets),
             headers: step.headers.clone(),
-            protocol: if config.protocol.http2 {
+            protocol: if config.protocol.http3 || config.engine_mode == celer_core::EngineMode::Http3 {
+                "HTTP/3".into()
+            } else if config.protocol.http2 {
                 "HTTP/2".into()
             } else {
                 "HTTP/1.1".into()
@@ -318,7 +323,9 @@ async fn execute_attack(args: &AttackArgs, cancel: CancellationToken) -> Result<
         started_at: chrono::Utc::now(),
         target: redact_url(&step.url, config.redact_secrets),
         method: step.method.clone(),
-        protocol: if config.protocol.http2 {
+        protocol: if config.protocol.http3 || config.engine_mode == celer_core::EngineMode::Http3 {
+            "HTTP/3".into()
+        } else if config.protocol.http2 {
             "HTTP/2".into()
         } else {
             "HTTP/1.1".into()
@@ -414,8 +421,17 @@ fn load_report_from_input(
     }
     // Accept either a JSON RunReport directly OR a CELER1/NDJSON sample stream.
     if !raw.starts_with(celer_report::STREAM_MAGIC)
-        && let Ok(report) = serde_json::from_slice::<RunReport>(&raw)
+        && let Ok(mut report) = serde_json::from_slice::<RunReport>(&raw)
     {
+        if !thresholds.is_empty() {
+            report.verdict = celer_metrics::evaluate_verdict(
+                &report,
+                thresholds,
+                false,
+                report.verdict.saturation_reasons.clone(),
+                report.metadata.interrupted,
+            );
+        }
         return Ok(report);
     }
     let stream = read_sample_stream(raw.as_slice())?;
@@ -654,9 +670,10 @@ async fn execute_replay(args: &ReplayArgs, cancel: CancellationToken) -> Result<
     let mut cfg = celer_core::RunConfig::default();
     cfg.guardrails.allow_hosts = args.allow_host.clone();
     cfg.duration = None;
-    cfg.max_requests = Some(1); // 1 full replay pass across all logged steps
+    let concurrency = args.concurrency.max(1);
+    cfg.max_requests = Some(concurrency as u64); // 1 full replay pass per VU across all logged steps
     cfg.load_model = LoadModel::ClosedLoop {
-        concurrency: 1, // deterministic sequential replay pass
+        concurrency,
         think_time: None,
     };
 

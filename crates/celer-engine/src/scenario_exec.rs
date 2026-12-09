@@ -11,8 +11,9 @@ use celer_core::{
 };
 use celer_metrics::{MetricsAggregator, WorkerMetrics};
 use celer_scenarios::{
-    AliasTable, AssertionKind, CaptureKind, CompiledAssertion, CompiledCapture, FeederStrategy,
-    MmapFeeder, ResponseView, VarTable, compile_template, has_placeholders, render_template,
+    AliasTable, AssertionKind, CaptureKind, CompiledAssertion, CompiledCapture, FeederBinding,
+    FeederStrategy, MmapFeeder, ResponseView, SlotValue, VarTable, compile_template,
+    has_placeholders, render_template_slots,
 };
 use celer_core::TemplateSegment;
 use chrono::Utc;
@@ -53,7 +54,7 @@ struct PreparedScenarioBundle {
     scenarios: Vec<CompiledScenarioRuntime>,
     alias: AliasTable,
     vars: VarTable,
-    feeders: Vec<Arc<MmapFeeder>>,
+    feeders: Vec<(Arc<MmapFeeder>, FeederBinding)>,
     static_origins: Vec<PreparedOrigin>,
     can_use_lean_http1: bool,
 }
@@ -102,6 +103,7 @@ fn is_static_lean_eligible(config: &RunConfig, plan: &ScenarioPlan) -> bool {
             if !st.captures.is_empty()
                 || !st.assertions.is_empty()
                 || matches!(st.compiled, CompiledRequest::BytecodeTemplate(_))
+                || st.url_template.is_some()
                 || has_placeholders(st.url.as_str())
                 || st
                     .headers
@@ -251,9 +253,14 @@ pub async fn run_scenario_plan(
             let mut steps = Vec::with_capacity(sc.steps.len());
             for st in &sc.steps {
                 let mut step_clone = st.clone();
-                let raw_url = step_clone.url.as_str().to_string();
+                // Prefer the original un-sanitized URL template so `{{...}}` placeholders in YAML/Hurl
+                // URLs are preserved for bytecode compilation rather than replaced by `placeholder`.
+                let raw_url = step_clone
+                    .url_template
+                    .clone()
+                    .unwrap_or_else(|| step_clone.url.as_str().to_string());
                 let body_str = String::from_utf8_lossy(&step_clone.body).into_owned();
-                let url_has_dyn = has_placeholders(&raw_url);
+                let url_has_dyn = step_clone.url_template.is_some() || has_placeholders(&raw_url);
                 let body_has_dyn = has_placeholders(&body_str);
                 let hdrs_have_dyn = step_clone
                     .headers
@@ -406,7 +413,9 @@ pub async fn run_scenario_plan(
         let mut feeders = Vec::with_capacity(plan.feeders.len());
         for df in &plan.feeders {
             let strat = FeederStrategy::parse(&df.strategy)?;
-            feeders.push(MmapFeeder::open(&df.name, Path::new(&df.path), strat)?);
+            let feeder = MmapFeeder::open(&df.name, Path::new(&df.path), strat)?;
+            let binding = feeder.bind(&vars);
+            feeders.push((feeder, binding));
         }
 
         let bundle = Arc::new(PreparedScenarioBundle {
@@ -483,6 +492,7 @@ pub async fn run_scenario_plan(
 
         #[cfg(target_os = "linux")]
         if let ExecutionBundle::StaticLean(ref sb) = bnd
+            && matches!(cfg.load_model, LoadModel::ClosedLoop { think_time: None, .. })
             && let Some(ref reqs) = sb.uniform_single_origin_reqs
             && sb.origins.len() == 1
             && sb.origins[0].tls.is_none()
@@ -632,7 +642,7 @@ async fn run_scenario_worker(
         });
     }
     let stop_ext = stop.clone();
-    tokio::task::spawn_local(async move {
+    let ext_cancel_task = tokio::task::spawn_local(async move {
         external_cancel.cancelled().await;
         stop_ext.cancel();
     });
@@ -669,6 +679,8 @@ async fn run_scenario_worker(
         })
     };
     let mut vu_handles = Vec::with_capacity(local_vus);
+    let remaining_vus = Rc::new(std::cell::Cell::new(local_vus));
+    let all_vus_done = Rc::new(tokio::sync::Notify::new());
 
     match bundle {
         ExecutionBundle::StaticLean(static_bundle) => {
@@ -686,6 +698,8 @@ async fn run_scenario_worker(
                 let es = current_elapsed_secs.clone();
                 let wd = watchdog_counters.clone();
                 let m = metrics.clone();
+                let rem = remaining_vus.clone();
+                let done_notify = all_vus_done.clone();
                 let seed = shared_cfg
                     .seed
                     .unwrap_or(0xCE1E_0003)
@@ -706,6 +720,11 @@ async fn run_scenario_worker(
                         SmallRng::seed_from_u64(seed),
                     )
                     .await;
+                    let left = rem.get().saturating_sub(1);
+                    rem.set(left);
+                    if left == 0 {
+                        done_notify.notify_one();
+                    }
                 }));
             }
         }
@@ -724,6 +743,8 @@ async fn run_scenario_worker(
                 let es = current_elapsed_secs.clone();
                 let wd = watchdog_counters.clone();
                 let m = metrics.clone();
+                let rem = remaining_vus.clone();
+                let done_notify = all_vus_done.clone();
                 let seed = shared_cfg
                     .seed
                     .unwrap_or(0xCE1E_0003)
@@ -743,14 +764,50 @@ async fn run_scenario_worker(
                         SmallRng::seed_from_u64(seed),
                     )
                     .await;
+                    let left = rem.get().saturating_sub(1);
+                    rem.set(left);
+                    if left == 0 {
+                        done_notify.notify_one();
+                    }
                 }));
             }
         }
     }
 
-    for h in vu_handles {
-        let _ = h.await;
+    // Wait for either the run duration/cancel token (`stop`) or natural VU completion (e.g. `-n`
+    // quota or unique feeder exhaustion) BEFORE starting the post-stop `drain_timeout`.
+    if remaining_vus.get() > 0 {
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = all_vus_done.notified() => {
+                stop.cancel();
+            }
+        }
+    } else {
+        stop.cancel();
     }
+
+    let drain_deadline = tokio::time::Instant::now() + shared_cfg.drain_timeout;
+    let mut idx = 0usize;
+    while idx < vu_handles.len() {
+        if tokio::time::timeout_at(drain_deadline, &mut vu_handles[idx])
+            .await
+            .is_err()
+        {
+            // Drain deadline expired: abort and await all remaining stragglers so every
+            // `Rc<RefCell<WorkerMetrics>>` clone is dropped before `Rc::try_unwrap`.
+            for straggler in &mut vu_handles[idx..] {
+                straggler.abort();
+            }
+            for straggler in &mut vu_handles[idx..] {
+                let _ = straggler.await;
+            }
+            break;
+        }
+        idx += 1;
+    }
+    ext_cancel_task.abort();
+    let _ = ext_cancel_task.await;
     elapsed_ticker.abort();
     let _ = elapsed_ticker.await;
 
@@ -784,6 +841,9 @@ async fn run_static_scenario_vu(
             config.protocol.keep_alive,
             config.record_phase_timings,
         );
+        if config.protocol.decompress {
+            conn.set_decompress(true);
+        }
         let len = reqs.len();
         let mut idx = vu_idx % len;
         let mut sent = 0u64;
@@ -831,14 +891,18 @@ async fn run_static_scenario_vu(
         .origins
         .iter()
         .map(|origin| {
-            LeanConnection::new(
+            let mut conn = LeanConnection::new(
                 origin.dns.clone(),
                 origin.tls.clone(),
                 config.protocol.local_addrs.clone(),
                 watchdog_counters.clone(),
                 config.protocol.keep_alive,
                 config.record_phase_timings,
-            )
+            );
+            if config.protocol.decompress {
+                conn.set_decompress(true);
+            }
+            conn
         })
         .collect();
 
@@ -927,21 +991,25 @@ async fn run_scenario_vu(
             .static_origins
             .iter()
             .map(|origin| {
-                LeanConnection::new(
+                let mut conn = LeanConnection::new(
                     origin.dns.clone(),
                     origin.tls.clone(),
                     config.protocol.local_addrs.clone(),
                     watchdog_counters.clone(),
                     config.protocol.keep_alive,
                     config.record_phase_timings,
-                )
+                );
+                if config.protocol.decompress {
+                    conn.set_decompress(true);
+                }
+                conn
             })
             .collect()
     } else {
         Vec::new()
     };
     let mut conns: HashMap<String, HyperConnection> = HashMap::new();
-    let mut slots: Vec<Option<String>> = vec![None; bundle.vars.len()];
+    let mut slots: Vec<SlotValue> = vec![SlotValue::default(); bundle.vars.len()];
     let mut scratch = BytesMut::with_capacity(1024);
     let mut resp_hdrs_buf: Vec<(String, String)> = Vec::new();
     let mut resp_body_buf: Vec<u8> = Vec::with_capacity(512);
@@ -959,11 +1027,13 @@ async fn run_scenario_vu(
         }
         iterations += 1;
 
-        // Clear per-iteration variable slots and pull fresh rows from mmap feeders.
-        slots.fill(None);
+        // Reset per-iteration variable slots while retaining String heap capacity.
+        for s in &mut slots {
+            s.unset();
+        }
         let mut feeder_ok = true;
-        for feeder in &bundle.feeders {
-            if !feeder.next_into_slots(&bundle.vars, &mut slots, &mut rng) {
+        for (feeder, binding) in &bundle.feeders {
+            if !feeder.next_into_bound_slots(binding, &bundle.vars, &mut slots, &mut rng) {
                 feeder_ok = false;
                 break;
             }
@@ -993,7 +1063,7 @@ async fn run_scenario_vu(
                     w.as_ref()
                 } else {
                     let segs = compiled_step.lean_wire_template.as_ref().unwrap();
-                    render_template(segs, &slots, &mut rng, &mut scratch);
+                    render_template_slots(segs, &slots, &mut rng, &mut scratch);
                     &scratch
                 };
                 let lean_res = lean_conns[origin_idx]
@@ -1040,7 +1110,7 @@ async fn run_scenario_vu(
                                 match cap.extract(&view, parsed_json.as_ref()) {
                                     Some(val) => {
                                         if cap.slot_id < slots.len() {
-                                            slots[cap.slot_id] = Some(val);
+                                            slots[cap.slot_id].assign(&val);
                                         }
                                     }
                                     None => {
@@ -1082,7 +1152,7 @@ async fn run_scenario_vu(
             // Render dynamic bytecode template OR use static step fields.
             let (method, url, headers, body) = match &compiled_step.step.compiled {
                 CompiledRequest::BytecodeTemplate(segs) => {
-                    render_template(segs, &slots, &mut rng, &mut scratch);
+                    render_template_slots(segs, &slots, &mut rng, &mut scratch);
                     match parse_rendered_request(&scratch) {
                         Ok(parts) => parts,
                         Err(_) => {
@@ -1170,7 +1240,9 @@ async fn run_scenario_vu(
             };
 
             let mut hmap = HeaderMap::new();
-            if let Some(host) = url.host_str() {
+            if !config.protocol.http2
+                && let Some(host) = url.host_str()
+            {
                 let hval = match url.port() {
                     Some(p) => format!("{host}:{p}"),
                     None => host.to_string(),
@@ -1233,7 +1305,7 @@ async fn run_scenario_vu(
                             match cap.extract(&view, parsed_json.as_ref()) {
                                 Some(val) => {
                                     if cap.slot_id < slots.len() {
-                                        slots[cap.slot_id] = Some(val);
+                                        slots[cap.slot_id].assign(&val);
                                     }
                                 }
                                 None => {

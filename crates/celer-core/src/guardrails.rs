@@ -9,6 +9,9 @@ use url::Url;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Guardrails {
     pub allow_hosts: Vec<String>,
+    /// Set when tightening two non-empty `allow_hosts` lists produces an empty intersection.
+    #[serde(default)]
+    pub deny_all: bool,
     pub max_rate: Option<f64>,
     pub max_concurrency: Option<usize>,
     pub max_requests: Option<u64>,
@@ -18,14 +21,35 @@ pub struct Guardrails {
 impl Guardrails {
     /// Tightens `self` with stricter ceilings from `other` (never widens).
     pub fn tighten_with(&mut self, other: &Guardrails) {
-        if !other.allow_hosts.is_empty() {
+        self.deny_all |= other.deny_all;
+        if self.deny_all {
+            self.allow_hosts.clear();
+        } else if !other.allow_hosts.is_empty() {
             if self.allow_hosts.is_empty() {
                 self.allow_hosts = other.allow_hosts.clone();
             } else {
-                // Keep intersection-like behavior: if self already had patterns, retain those
-                // allowed by `other`.
-                self.allow_hosts
-                    .retain(|h| other.allow_hosts.iter().any(|o| pattern_matches_host(o, h)));
+                // Symmetric intersection: keep every pattern from `self` allowed by `other`
+                // and every narrower pattern from `other` allowed by `self`.
+                let mut merged = Vec::new();
+                for h in &self.allow_hosts {
+                    if other.allow_hosts.iter().any(|o| pattern_matches_host(o, h))
+                        && !merged.iter().any(|m: &String| m.eq_ignore_ascii_case(h))
+                    {
+                        merged.push(h.clone());
+                    }
+                }
+                for o in &other.allow_hosts {
+                    if self.allow_hosts.iter().any(|h| pattern_matches_host(h, o))
+                        && !merged.iter().any(|m: &String| m.eq_ignore_ascii_case(o))
+                    {
+                        merged.push(o.clone());
+                    }
+                }
+                self.allow_hosts = merged;
+                if self.allow_hosts.is_empty() {
+                    // Never fail open to unrestricted when two non-empty allowlists are disjoint.
+                    self.deny_all = true;
+                }
             }
         }
         if let Some(mr) = other.max_rate {
@@ -49,6 +73,12 @@ impl Guardrails {
         }
 
         if let Some(max_dur) = self.max_duration {
+            if config.warmup > max_dur {
+                return Err(CelerError::GuardrailViolation(format!(
+                    "requested warmup {:?} exceeds max_duration guardrail {max_dur:?}",
+                    config.warmup
+                )));
+            }
             match config.duration {
                 None if config.max_requests.is_none() => {
                     return Err(CelerError::GuardrailViolation(format!(
@@ -60,10 +90,14 @@ impl Guardrails {
                         "soak mode (-z 0) is forbidden when max_duration guardrail ({max_dur:?}) is active"
                     )));
                 }
-                Some(d) if d > max_dur => {
-                    return Err(CelerError::GuardrailViolation(format!(
-                        "requested duration {d:?} exceeds max_duration guardrail {max_dur:?}"
-                    )));
+                Some(d) => {
+                    let total = config.warmup.checked_add(d);
+                    if total.is_none_or(|t| t > max_dur) {
+                        return Err(CelerError::GuardrailViolation(format!(
+                            "requested warmup ({:?}) + duration ({d:?}) exceeds max_duration guardrail {max_dur:?}",
+                            config.warmup
+                        )));
+                    }
                 }
                 _ => {}
             }
@@ -118,13 +152,16 @@ impl Guardrails {
                 }
             }
             LoadModel::Staged { stages, mode } => {
-                let total_dur: Duration = stages.iter().map(|s| s.duration).sum();
-                if let Some(max_dur) = self.max_duration
-                    && total_dur > max_dur
-                {
-                    return Err(CelerError::GuardrailViolation(format!(
-                        "total staged duration {total_dur:?} exceeds max_duration guardrail {max_dur:?}"
-                    )));
+                if let Some(max_dur) = self.max_duration {
+                    let total_dur = stages
+                        .iter()
+                        .try_fold(config.warmup, |acc, s| acc.checked_add(s.duration));
+                    if total_dur.is_none_or(|t| t > max_dur) {
+                        return Err(CelerError::GuardrailViolation(format!(
+                            "warmup ({:?}) + total staged duration exceeds max_duration guardrail {max_dur:?}",
+                            config.warmup
+                        )));
+                    }
                 }
                 for stage in stages {
                     match mode {
@@ -167,6 +204,11 @@ impl Guardrails {
 
     /// Validates a URL's host against `allow_hosts` before DNS resolution.
     pub fn validate_url(&self, url: &Url) -> Result<(), CelerError> {
+        if self.deny_all {
+            return Err(CelerError::GuardrailViolation(
+                "all hosts are denied by intersected --allow-host guardrails".into(),
+            ));
+        }
         if self.allow_hosts.is_empty() {
             return Ok(());
         }
@@ -191,14 +233,18 @@ impl Guardrails {
 
     /// Validates a resolved IP address pre-connect (DNS rebinding defense).
     pub fn validate_resolved_ip(&self, ip: IpAddr) -> Result<(), CelerError> {
+        if self.deny_all {
+            return Err(CelerError::GuardrailViolation(format!(
+                "resolved IP '{ip}' is denied by intersected --allow-host guardrails"
+            )));
+        }
         if self.allow_hosts.is_empty() {
             return Ok(());
         }
         // Only enforce IP-level check if at least one CIDR or IP literal is in allow_hosts.
-        let has_ip_or_cidr = self
-            .allow_hosts
-            .iter()
-            .any(|p| p.contains('/') || p.parse::<IpAddr>().is_ok() || p == "localhost");
+        let has_ip_or_cidr = self.allow_hosts.iter().any(|p| {
+            p.contains('/') || p.parse::<IpAddr>().is_ok() || p.eq_ignore_ascii_case("localhost")
+        });
         if !has_ip_or_cidr {
             return Ok(());
         }
@@ -238,10 +284,14 @@ pub fn pattern_matches_host(pattern: &str, host: &str) -> bool {
     {
         return matched;
     }
+    if cidr_contains_cidr(pat, h).unwrap_or(false) {
+        return true;
+    }
     if let Some(suffix) = pat.strip_prefix("*.") {
-        return h.len() > suffix.len()
-            && h.to_ascii_lowercase()
-                .ends_with(&format!(".{}", suffix.to_ascii_lowercase()));
+        let dot_pos = h.len().checked_sub(suffix.len() + 1);
+        return dot_pos.is_some_and(|idx| {
+            h.as_bytes()[idx] == b'.' && h[idx + 1..].eq_ignore_ascii_case(suffix)
+        });
     }
     false
 }
@@ -265,6 +315,44 @@ fn cidr_matches(cidr: &str, ip: IpAddr) -> Option<bool> {
                 !0u128 << (128 - prefix)
             };
             Some((u128::from(net) & mask) == (u128::from(addr) & mask))
+        }
+        (IpAddr::V4(_), IpAddr::V6(_)) | (IpAddr::V6(_), IpAddr::V4(_)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Returns `Some(true)` if `outer` and `inner` are same-family CIDRs where `outer` contains
+/// every address in `inner` (`outer_prefix <= inner_prefix` and masked network prefixes match).
+fn cidr_contains_cidr(outer: &str, inner: &str) -> Option<bool> {
+    let (outer_net_str, outer_prefix_str) = outer.split_once('/')?;
+    let (inner_net_str, inner_prefix_str) = inner.split_once('/')?;
+    let outer_prefix: u32 = outer_prefix_str.parse().ok()?;
+    let inner_prefix: u32 = inner_prefix_str.parse().ok()?;
+    match (
+        outer_net_str.parse::<IpAddr>().ok()?,
+        inner_net_str.parse::<IpAddr>().ok()?,
+    ) {
+        (IpAddr::V4(o_net), IpAddr::V4(i_net)) if outer_prefix <= 32 && inner_prefix <= 32 => {
+            if outer_prefix > inner_prefix {
+                return Some(false);
+            }
+            let mask = if outer_prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - outer_prefix)
+            };
+            Some((u32::from(o_net) & mask) == (u32::from(i_net) & mask))
+        }
+        (IpAddr::V6(o_net), IpAddr::V6(i_net)) if outer_prefix <= 128 && inner_prefix <= 128 => {
+            if outer_prefix > inner_prefix {
+                return Some(false);
+            }
+            let mask = if outer_prefix == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - outer_prefix)
+            };
+            Some((u128::from(o_net) & mask) == (u128::from(i_net) & mask))
         }
         (IpAddr::V4(_), IpAddr::V6(_)) | (IpAddr::V6(_), IpAddr::V4(_)) => Some(false),
         _ => None,
@@ -298,24 +386,41 @@ pub fn redact_header_value(name: &str, value: &str, redact: bool) -> String {
     }
 }
 
-/// Redacts sensitive query parameters (`token`, `api_key`, `secret`, `password`, `sig`).
+/// Redacts embedded URL credentials and sensitive query parameters (`token`, `api_key`, `secret`, `password`, `sig`).
 pub fn redact_url(url: &Url, redact: bool) -> String {
-    if !redact || url.query().is_none() {
+    if !redact {
         return url.to_string();
     }
     const SENSITIVE_PARAMS: &[&str] = &["token", "api_key", "secret", "password", "sig"];
+    let has_auth = !url.username().is_empty() || url.password().is_some();
+    let has_sensitive_query = url.query().is_some()
+        && url
+            .query_pairs()
+            .any(|(k, _)| SENSITIVE_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p)));
+    if !has_auth && !has_sensitive_query {
+        return url.to_string();
+    }
+
     let mut cloned = url.clone();
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| {
-            if SENSITIVE_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p)) {
-                (k.into_owned(), "[REDACTED]".to_string())
-            } else {
-                (k.into_owned(), v.into_owned())
-            }
-        })
-        .collect();
-    {
+    if has_auth {
+        if !cloned.username().is_empty() {
+            let _ = cloned.set_username("REDACTED");
+        }
+        if cloned.password().is_some() {
+            let _ = cloned.set_password(Some("REDACTED"));
+        }
+    }
+    if has_sensitive_query {
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| {
+                if SENSITIVE_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p)) {
+                    (k.into_owned(), "[REDACTED]".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
         let mut qp = cloned.query_pairs_mut();
         qp.clear();
         for (k, v) in &pairs {
@@ -433,6 +538,7 @@ impl ThresholdRule {
             || raw_val.ends_with("ms")
             || raw_val.ends_with('s')
             || raw_val.ends_with('m')
+            || raw_val.ends_with('h')
         {
             let dur = humantime::parse_duration(raw_val).map_err(|e| {
                 CelerError::ParseError(format!("invalid duration '{raw_val}': {e}"))
@@ -443,6 +549,12 @@ impl ThresholdRule {
                 CelerError::ParseError(format!("invalid numeric value '{raw_val}': {e}"))
             })?
         };
+
+        if !value.is_finite() {
+            return Err(CelerError::ParseError(format!(
+                "threshold value must be finite in '{expr}'"
+            )));
+        }
 
         Ok(Self {
             raw_expr: expr.to_string(),
@@ -541,5 +653,46 @@ mod tests {
         let err_rule = ThresholdRule::parse("error_rate > 1%").unwrap();
         assert!(!err_rule.is_triggered(0.005));
         assert!(err_rule.is_triggered(0.02));
+    }
+
+    #[test]
+    fn tighten_with_nested_cidr_keeps_narrower_subnet() {
+        let mut broad = Guardrails {
+            allow_hosts: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let narrow = Guardrails {
+            allow_hosts: vec!["10.1.0.0/16".into()],
+            ..Default::default()
+        };
+        broad.tighten_with(&narrow);
+        assert!(!broad.deny_all);
+        assert_eq!(broad.allow_hosts, vec!["10.1.0.0/16".to_string()]);
+        assert!(broad.validate_url(&Url::parse("http://10.1.2.3/").unwrap()).is_ok());
+        assert!(broad.validate_url(&Url::parse("http://10.2.0.1/").unwrap()).is_err());
+
+        // Symmetric order: narrow tightened with broad also keeps narrow.
+        let mut narrow2 = Guardrails {
+            allow_hosts: vec!["10.1.0.0/16".into()],
+            ..Default::default()
+        };
+        let broad2 = Guardrails {
+            allow_hosts: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        narrow2.tighten_with(&broad2);
+        assert!(!narrow2.deny_all);
+        assert_eq!(narrow2.allow_hosts, vec!["10.1.0.0/16".to_string()]);
+
+        // Disjoint CIDRs still fail closed with deny_all.
+        let mut disjoint = Guardrails {
+            allow_hosts: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        disjoint.tighten_with(&Guardrails {
+            allow_hosts: vec!["192.168.0.0/16".into()],
+            ..Default::default()
+        });
+        assert!(disjoint.deny_all);
     }
 }

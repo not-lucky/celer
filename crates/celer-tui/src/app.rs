@@ -79,6 +79,8 @@ pub struct TuiApp {
     pub status_message: Option<String>,
     pub bookmark_input: Option<String>,
     pub control: LiveControl,
+    redacted_url: String,
+    redacted_headers: Vec<(String, String)>,
 }
 
 impl TuiApp {
@@ -87,6 +89,15 @@ impl TuiApp {
             cfg.load_model,
             LoadModel::OpenLoop { .. } | LoadModel::Staged { .. }
         );
+        let redacted_url = match Url::parse(&cfg.target_url) {
+            Ok(u) => redact_url(&u, cfg.redact_secrets),
+            Err(_) => cfg.target_url.clone(),
+        };
+        let redacted_headers: Vec<(String, String)> = cfg
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), redact_header_value(k, v, cfg.redact_secrets)))
+            .collect();
         Self {
             cfg,
             active_tab: TuiTab::TimeSeries,
@@ -105,7 +116,14 @@ impl TuiApp {
             status_message: None,
             bookmark_input: None,
             control,
+            redacted_url,
+            redacted_headers,
         }
+    }
+
+    /// Returns the secret-redacted target URL for safe display in the TUI header and inspector.
+    pub fn redacted_url(&self) -> &str {
+        &self.redacted_url
     }
 
     /// Ingests a new `LiveSnapshot` from the engine (off hot path).
@@ -162,27 +180,11 @@ impl TuiApp {
             return;
         }
 
-        let safe_url = match Url::parse(&self.cfg.target_url) {
-            Ok(u) => redact_url(&u, self.cfg.redact_secrets),
-            Err(_) => self.cfg.target_url.clone(),
-        };
-        let safe_headers: Vec<(String, String)> = self
-            .cfg
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    redact_header_value(k, v, self.cfg.redact_secrets),
-                )
-            })
-            .collect();
-
         let record = SampledRequestRecord {
             request_id: sample.request_id,
             method: self.cfg.method.clone(),
-            url: safe_url,
-            headers: safe_headers,
+            url: self.redacted_url.clone(),
+            headers: self.redacted_headers.clone(),
             status_code: sample.status_code,
             latency_ms: sample.completed_at_ns.saturating_sub(sample.sent_at_ns) as f64
                 / 1_000_000.0,
@@ -260,7 +262,7 @@ impl TuiApp {
             .join(format!("celer-snapshot-{ts}.json"));
         let payload = serde_json::json!({
             "schema_version": celer_core::REPORT_SCHEMA_VERSION,
-            "target": self.cfg.target_url,
+            "target": self.redacted_url,
             "method": self.cfg.method,
             "snapshot": self.latest,
             "bookmarks": self.bookmarks,

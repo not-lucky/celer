@@ -45,17 +45,27 @@ pub async fn run_worker_once(
         let mut last_err = None;
         let mut connected = None;
         for attempt in 0..20 {
-            match TcpStream::connect(cfg.coordinator).await {
-                Ok(s) => {
+            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(cfg.coordinator)).await {
+                Ok(Ok(s)) => {
                     connected = Some(s);
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && attempt < 19 => {
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused && attempt < 19 => {
                     last_err = Some(e);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(CelerError::Interrupted),
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     last_err = Some(e);
+                    break;
+                }
+                Err(_) => {
+                    last_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ));
                     break;
                 }
             }
@@ -129,7 +139,19 @@ pub async fn run_worker_once(
                 )
                 .await?;
             }
-            Some(CoordinatorMsg::StartPlan { config, plan, .. }) => {
+            Some(CoordinatorMsg::StartPlan {
+                config,
+                mut plan,
+                step_bodies,
+                ..
+            }) => {
+                for (sc, sc_bodies) in plan.scenarios.iter_mut().zip(step_bodies) {
+                    for (step, body) in sc.steps.iter_mut().zip(sc_bodies) {
+                        if !body.is_empty() {
+                            step.body = body.into();
+                        }
+                    }
+                }
                 break (*config, *plan);
             }
             Some(CoordinatorMsg::Abort { reason }) => {
@@ -146,10 +168,18 @@ pub async fn run_worker_once(
         }
     };
 
-    // Recompile static wire slabs after JSON deserialization so workers hit the zero-alloc fast path.
+    // Recompile static wire slabs after JSON deserialization (skipping templated steps with `{{...}}`).
     for sc in &mut plan.scenarios {
         for step in &mut sc.steps {
-            if matches!(step.compiled, celer_core::CompiledRequest::Empty)
+            let has_tpl = step.url_template.is_some()
+                || step.url.as_str().contains("{{")
+                || step
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.contains("{{") || v.contains("{{"))
+                || std::str::from_utf8(&step.body).is_ok_and(|b| b.contains("{{"));
+            if !has_tpl
+                && matches!(step.compiled, celer_core::CompiledRequest::Empty)
                 && let Ok(m) = http::Method::from_bytes(step.method.as_bytes())
                 && let Ok(wire) = celer_core::build_http1_wire_request(
                     &m,
@@ -233,6 +263,8 @@ pub async fn run_worker_once(
 
     let ctrl_clone = control.clone();
     let rc_clone = run_cancel.clone();
+    let max_rate_ceiling = run_cfg.guardrails.max_rate;
+    let max_conc_ceiling = run_cfg.guardrails.max_concurrency;
     let reader_task = tokio::spawn(async move {
         loop {
             match recv_frame::<_, CoordinatorMsg>(&mut r_half).await {
@@ -240,8 +272,18 @@ pub async fn run_worker_once(
                     target_rps,
                     target_vus,
                 })) => {
-                    ctrl_clone.set_target_rps(target_rps);
-                    ctrl_clone.set_target_vus(target_vus);
+                    if target_rps.is_finite() && target_rps > 0.0 {
+                        let clamped_rps = match max_rate_ceiling {
+                            Some(ceil) => target_rps.min(ceil),
+                            None => target_rps,
+                        };
+                        ctrl_clone.set_target_rps(clamped_rps);
+                    }
+                    let clamped_vus = match max_conc_ceiling {
+                        Some(ceil) => target_vus.max(1).min(ceil.max(1)),
+                        None => target_vus.max(1),
+                    };
+                    ctrl_clone.set_target_vus(clamped_vus);
                 }
                 Ok(Some(CoordinatorMsg::Abort { .. })) | Ok(None) | Err(_) => {
                     rc_clone.cancel();

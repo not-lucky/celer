@@ -1,4 +1,4 @@
-use crate::template::VarTable;
+use crate::template::{SlotValue, VarTable};
 use celer_core::CelerError;
 use memmap2::Mmap;
 use rand::Rng;
@@ -112,10 +112,9 @@ impl MmapFeeder {
         };
 
         let bytes = backing.as_bytes();
-        let mut all_spans = index_non_empty_lines(bytes);
+        let (first_span, all_spans) = index_non_empty_lines(bytes, format == FeederFormat::Csv);
         let mut headers = Vec::new();
-        if format == FeederFormat::Csv && !all_spans.is_empty() {
-            let (s, e) = all_spans.remove(0);
+        if let Some((s, e)) = first_span {
             let header_line = std::str::from_utf8(&bytes[s..e]).map_err(|err| {
                 CelerError::ParseError(format!(
                     "non-UTF-8 CSV header in '{}': {err}",
@@ -146,6 +145,101 @@ impl MmapFeeder {
 
     pub fn strategy(&self) -> FeederStrategy {
         self.strategy
+    }
+
+    /// Pre-resolves CSV columns and Lines aliases to dense `VarTable` slot indices once at startup
+    /// so steady-state `next_into_bound_slots` executes with zero `HashMap` lookups or `format!` calls.
+    pub fn bind(&self, vars: &VarTable) -> FeederBinding {
+        let mut csv_col_slots = Vec::with_capacity(self.headers.len());
+        if self.format == FeederFormat::Csv {
+            for col in &self.headers {
+                csv_col_slots.push(resolve_alias_slots(&self.name, col, vars));
+            }
+        }
+        let mut lines_slots = Vec::new();
+        if self.format == FeederFormat::Lines {
+            for slot in resolve_alias_slots(&self.name, "line", vars) {
+                if !lines_slots.contains(&slot) {
+                    lines_slots.push(slot);
+                }
+            }
+            for slot in resolve_alias_slots(&self.name, "value", vars) {
+                if !lines_slots.contains(&slot) {
+                    lines_slots.push(slot);
+                }
+            }
+            if let Some(slot) = vars.get(&self.name)
+                && !lines_slots.contains(&slot)
+            {
+                lines_slots.push(slot);
+            }
+        }
+        FeederBinding {
+            csv_col_slots,
+            lines_slots,
+        }
+    }
+
+    /// Hot-path row reader using pre-bound slot IDs and reusable `SlotValue` capacity.
+    /// Returns `false` only when `FeederStrategy::Unique` is exhausted.
+    pub fn next_into_bound_slots<R: Rng>(
+        &self,
+        binding: &FeederBinding,
+        vars: &VarTable,
+        slots: &mut [SlotValue],
+        rng: &mut R,
+    ) -> bool {
+        let len = self.row_spans.len();
+        if len == 0 {
+            return false;
+        }
+        let idx = match self.strategy {
+            FeederStrategy::RoundRobin => self.cursor.0.fetch_add(1, Ordering::Relaxed) % len,
+            FeederStrategy::Random => rng.gen_range(0..len),
+            FeederStrategy::Unique => {
+                let i = self.cursor.0.fetch_add(1, Ordering::Relaxed);
+                if i >= len {
+                    return false;
+                }
+                i
+            }
+        };
+
+        let (start, end) = self.row_spans[idx];
+        let raw = &self.backing.as_bytes()[start..end];
+        let Ok(line) = std::str::from_utf8(raw) else {
+            return true;
+        };
+
+        match self.format {
+            FeederFormat::Csv => {
+                let mut scratch = String::new();
+                for_each_csv_field(line, &mut scratch, |col_idx, val| {
+                    if let Some(target_slots) = binding.csv_col_slots.get(col_idx) {
+                        for &slot in target_slots {
+                            slots[slot].assign(val);
+                        }
+                    }
+                });
+            }
+            FeederFormat::Jsonl => {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(line) {
+                    for (k, v) in map {
+                        let s = json_scalar_to_string(&v);
+                        for slot in resolve_alias_slots(&self.name, &k, vars) {
+                            slots[slot].assign(&s);
+                        }
+                    }
+                }
+            }
+            FeederFormat::Lines => {
+                let trimmed = line.trim();
+                for &slot in &binding.lines_slots {
+                    slots[slot].assign(trimmed);
+                }
+            }
+        }
+        true
     }
 
     /// Populates `slots` for the next row according to `self.strategy`.
@@ -206,6 +300,35 @@ impl MmapFeeder {
     }
 }
 
+/// Pre-compiled slot mapping for zero-HashMap feeder row ingestion.
+#[derive(Debug, Clone)]
+pub struct FeederBinding {
+    csv_col_slots: Vec<Vec<usize>>,
+    lines_slots: Vec<usize>,
+}
+
+fn resolve_alias_slots(feeder_name: &str, col: &str, vars: &VarTable) -> Vec<usize> {
+    let mut out = Vec::new();
+    if let Some(slot) = vars.get(col) {
+        out.push(slot);
+    }
+    let qualified = format!("{feeder_name}.{col}");
+    if let Some(slot) = vars.get(&qualified)
+        && !out.contains(&slot)
+    {
+        out.push(slot);
+    }
+    if feeder_name == "feed" || feeder_name == "users" {
+        let user_q = format!("user.{col}");
+        if let Some(slot) = vars.get(&user_q)
+            && !out.contains(&slot)
+        {
+            out.push(slot);
+        }
+    }
+    out
+}
+
 fn set_var_aliases(
     feeder_name: &str,
     col: &str,
@@ -263,7 +386,12 @@ fn first_non_empty_line(bytes: &[u8]) -> Option<&str> {
     None
 }
 
-fn index_non_empty_lines(bytes: &[u8]) -> Vec<(usize, usize)> {
+/// Indexes non-empty lines in `bytes`. When `split_first` is true (CSV), returns the first
+/// non-empty span separately so we avoid an O(N) `Vec::remove(0)` memmove.
+type LineSpan = (usize, usize);
+
+fn index_non_empty_lines(bytes: &[u8], split_first: bool) -> (Option<LineSpan>, Vec<LineSpan>) {
+    let mut first = None;
     let mut spans = Vec::new();
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
@@ -273,7 +401,11 @@ fn index_non_empty_lines(bytes: &[u8]) -> Vec<(usize, usize)> {
                 end -= 1;
             }
             if end > start && bytes[start..end].iter().any(|c| !c.is_ascii_whitespace()) {
-                spans.push((start, end));
+                if split_first && first.is_none() {
+                    first = Some((start, end));
+                } else {
+                    spans.push((start, end));
+                }
             }
             start = i + 1;
         }
@@ -284,45 +416,75 @@ fn index_non_empty_lines(bytes: &[u8]) -> Vec<(usize, usize)> {
             end -= 1;
         }
         if end > start && bytes[start..end].iter().any(|c| !c.is_ascii_whitespace()) {
-            spans.push((start, end));
+            if split_first && first.is_none() {
+                first = Some((start, end));
+            } else {
+                spans.push((start, end));
+            }
         }
     }
-    spans
+    (first, spans)
+}
+
+/// Zero-allocation streaming RFC-4180 CSV field iterator preserving whitespace inside quoted fields.
+fn for_each_csv_field<F: FnMut(usize, &str)>(line: &str, scratch: &mut String, mut on_field: F) {
+    let bytes = line.as_bytes();
+    let mut col_idx = 0usize;
+    let mut pos = 0usize;
+    loop {
+        // Fast path: unquoted field without quotes
+        let mut start = pos;
+        while start < bytes.len() && (bytes[start] == b' ' || bytes[start] == b'\t') {
+            start += 1;
+        }
+        if start < bytes.len() && bytes[start] == b'"' {
+            // Quoted field (preserve inner whitespace per RFC 4180)
+            scratch.clear();
+            let mut i = start + 1;
+            let mut chars = line[i..].chars().peekable();
+            while let Some(ch) = chars.next() {
+                i += ch.len_utf8();
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        i += 1;
+                        scratch.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    scratch.push(ch);
+                }
+            }
+            on_field(col_idx, scratch.as_str());
+            col_idx += 1;
+            // Advance past next comma
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            pos = i + 1;
+        } else {
+            let mut end = pos;
+            while end < bytes.len() && bytes[end] != b',' {
+                end += 1;
+            }
+            on_field(col_idx, line[pos..end].trim());
+            col_idx += 1;
+            if end >= bytes.len() {
+                break;
+            }
+            pos = end + 1;
+        }
+    }
 }
 
 /// RFC-4180-compatible single CSV row splitter handling quoted fields and escaped `""`.
 fn split_csv_row(line: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(ch);
-            }
-        } else {
-            match ch {
-                ',' => {
-                    out.push(cur.trim().to_string());
-                    cur.clear();
-                }
-                '"' if cur.trim().is_empty() => {
-                    cur.clear();
-                    in_quotes = true;
-                }
-                _ => cur.push(ch),
-            }
-        }
-    }
-    out.push(cur.trim().to_string());
+    let mut scratch = String::new();
+    for_each_csv_field(line, &mut scratch, |_, field| out.push(field.to_string()));
     out
 }

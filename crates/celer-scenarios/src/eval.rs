@@ -274,8 +274,7 @@ impl CompiledAssertion {
             AssertionKind::HeaderEq(name, expected) => resp
                 .headers
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .is_some_and(|(_, v)| v == expected),
+                .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == expected),
             AssertionKind::JsonPathEq(tokens, expected) => parsed_json
                 .and_then(|root| eval_jsonpath(root, tokens))
                 .is_some_and(|v| match v {
@@ -288,7 +287,8 @@ impl CompiledAssertion {
                 .and_then(|root| eval_jsonpath(root, tokens))
                 .is_some(),
             AssertionKind::BodyContains(needle) => {
-                std::str::from_utf8(resp.body).is_ok_and(|s| s.contains(needle.as_str()))
+                let nb = needle.as_bytes();
+                nb.is_empty() || resp.body.windows(nb.len()).any(|w| w == nb)
             }
             AssertionKind::BodyRegex(re) => {
                 std::str::from_utf8(resp.body).is_ok_and(|s| re.is_match(s))
@@ -335,8 +335,9 @@ pub fn parse_jsonpath(expr: &str) -> Result<Vec<JsonPathToken>, CelerError> {
                 }
                 let inner = rest[start..i].trim();
                 i += 1; // skip ']'
-                if (inner.starts_with('"') && inner.ends_with('"'))
-                    || (inner.starts_with('\'') && inner.ends_with('\''))
+                if inner.len() >= 2
+                    && ((inner.starts_with('"') && inner.ends_with('"'))
+                        || (inner.starts_with('\'') && inner.ends_with('\'')))
                 {
                     tokens.push(JsonPathToken::Key(inner[1..inner.len() - 1].to_string()));
                 } else {
@@ -393,17 +394,13 @@ fn compile_simple_xpath(expr: &str) -> Result<CompiledXPath, CelerError> {
     let cleaned = expr.trim().trim_start_matches('/');
     let parts: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty()).collect();
     let Some(&last) = parts.last() else {
-        return Ok(CompiledXPath {
-            re: None,
-            trim: false,
-        });
+        return Err(CelerError::ParseError(format!("invalid empty xpath '{expr}'")));
     };
     if let Some(attr) = last.strip_prefix('@') {
         let Some(tag) = parts.len().checked_sub(2).and_then(|i| parts.get(i)) else {
-            return Ok(CompiledXPath {
-                re: None,
-                trim: false,
-            });
+            return Err(CelerError::ParseError(format!(
+                "invalid xpath '{expr}': attribute selector requires a parent tag"
+            )));
         };
         let re = Regex::new(&format!(
             r#"<{tag}\b[^>]*\b{attr}\s*=\s*["']([^"']*)["']"#,

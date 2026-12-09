@@ -6,11 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Guardrail-bounded Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio for Celer"
 
-[features]
-default = ["io-uring", "http3"]
-io-uring = ["celer-engine/io-uring"]
-http3 = ["celer-engine/http3"]
-
 [dependencies]
 bytes.workspace = true
 celer-core.workspace = true
@@ -21,7 +16,6 @@ celer-scenarios.workspace = true
 core_affinity.workspace = true
 http.workspace = true
 humantime.workspace = true
-libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

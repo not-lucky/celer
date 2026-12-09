@@ -1757,18 +1757,21 @@ pub(crate) fn parse_response_headers(buf: &[u8]) -> Result<Option<ParsedResponse
                 while pos < buf.len() {
                     let b0 = buf[pos];
                     if b0 == b'\r' {
-                        if pos + 1 < buf.len() && buf[pos + 1] == b'\n' {
-                            let header_len = pos + 2;
-                            return Ok(Some(finalize_parsed_response(
-                                code,
-                                version,
-                                header_len,
-                                content_length,
-                                chunked,
-                                conn_close,
-                                conn_keep_alive,
-                                is_gzip,
-                            )));
+                        if pos + 1 < buf.len() {
+                            if buf[pos + 1] == b'\n' {
+                                let header_len = pos + 2;
+                                return Ok(Some(finalize_parsed_response(
+                                    code,
+                                    version,
+                                    header_len,
+                                    content_length,
+                                    chunked,
+                                    conn_close,
+                                    conn_keep_alive,
+                                    is_gzip,
+                                )));
+                            }
+                            return Err(TransportErrorKind::ProtocolError);
                         }
                         return Ok(None);
                     }
@@ -1808,12 +1811,11 @@ pub(crate) fn parse_response_headers(buf: &[u8]) -> Result<Option<ParsedResponse
                                 && line[10] == b':'
                                 && line[..10].eq_ignore_ascii_case(b"connection")
                             {
-                                let val = trim_ascii_bytes(&line[11..]);
-                                if val.eq_ignore_ascii_case(b"close") {
-                                    conn_close = true;
-                                } else if val.eq_ignore_ascii_case(b"keep-alive") {
-                                    conn_keep_alive = true;
-                                }
+                                parse_connection_tokens(
+                                    &line[11..],
+                                    &mut conn_close,
+                                    &mut conn_keep_alive,
+                                );
                             } else if line.len() > 17
                                 && line[16] == b':'
                                 && line[..16].eq_ignore_ascii_case(b"content-encoding")
@@ -1932,12 +1934,7 @@ fn extract_parsed_response(
                 }
             }
             10 if h.name.eq_ignore_ascii_case("connection") => {
-                let val = trim_ascii_bytes(h.value);
-                if val.eq_ignore_ascii_case(b"close") {
-                    conn_close = true;
-                } else if val.eq_ignore_ascii_case(b"keep-alive") {
-                    conn_keep_alive = true;
-                }
+                parse_connection_tokens(h.value, &mut conn_close, &mut conn_keep_alive);
             }
             16 if h.name.eq_ignore_ascii_case("content-encoding")
                 && contains_ascii_ignore_case(h.value, b"gzip") =>
@@ -1969,6 +1966,25 @@ fn extract_parsed_response(
     };
 
     Ok((code, header_len, framing, keep_alive, is_gzip))
+}
+
+#[inline]
+fn parse_connection_tokens(val: &[u8], conn_close: &mut bool, conn_keep_alive: &mut bool) {
+    let trimmed = trim_ascii_bytes(val);
+    if trimmed.eq_ignore_ascii_case(b"close") {
+        *conn_close = true;
+    } else if trimmed.eq_ignore_ascii_case(b"keep-alive") {
+        *conn_keep_alive = true;
+    } else if memchr::memchr(b',', trimmed).is_some() {
+        for tok in trimmed.split(|&b| b == b',') {
+            let t = trim_ascii_bytes(tok);
+            if t.eq_ignore_ascii_case(b"close") {
+                *conn_close = true;
+            } else if t.eq_ignore_ascii_case(b"keep-alive") {
+                *conn_keep_alive = true;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2197,8 +2213,6 @@ pub async fn dial_tuned_tcp(
         .map_err(|e| classify_io_error(&e, counters))?;
     let _ = socket.set_nodelay(true);
     let _ = socket.set_reuse_address(true);
-    let _ = socket.set_send_buffer_size(256 * 1024);
-    let _ = socket.set_recv_buffer_size(256 * 1024);
     socket
         .set_nonblocking(true)
         .map_err(|e| classify_io_error(&e, counters))?;

@@ -16,13 +16,13 @@
 - **Scenarios, Replay & Capacity Discovery (`celer-scenarios`)**
   - Auto-detected inputs: URLs, `curl` commands (`--paste`), Vegeta/Siege target files, YAML workflows, `.hurl` suites, Nginx/JSON access logs (`celer replay`), and OpenAPI 3.x specs (`celer openapi`).
   - Bytecode-compiled templates, memory-mapped CSV/JSONL feeders, JSONPath/regex/header captures, assertions, and automated saturation discovery (`celer ramp --refine`).
-  - The isolated per-worker Lua 5.4 VM (`wrk`-compatible `setup`/`request`/`response`/`done` hooks) ships as a `celer-scenarios` library API behind the `lua` feature. It is not wired into the `celer` runner, so the default build links Lua 5.4 without a call site and `celer run` rejects `.lua` inputs.
+  - The isolated per-worker Lua 5.4 VM (`wrk`-compatible `setup`/`request`/`response`/`done` hooks) is always built in and wired into `celer` via `--lua <script.lua> <URL>`, running one isolated Lua 5.4 VM per worker thread.
 - **Observability, Reporting & History (`celer-tui`, `celer-report`, `celer-server`)**
   - Interactive `ratatui` TUI with live sparklines, latency heatmaps, request inspector, mid-run snapshots, and bookmarks.
   - Offline single-file HTML reports, versioned JSON (`schema_version: 1`), JUnit XML, CSV, Markdown, JSON Schema, Prometheus `/metrics` exporter, and an offline WebSocket Web UI (`--web-ui`).
   - Automatic local run history (`@last`, `@prev`, `@<N>`, `@tag:<name>`) with secret redaction by default.
 - **Distributed Cluster & Guardrail-Bounded MCP (`celer-cluster`, `celer-mcp`)**
-  - Coordinator/worker TCP cluster (`celer cluster coordinator` / `celer cluster worker`) with core-weighted or equal load partitioning, shared-secret authentication, and lossless V2 `HdrHistogram` merging.
+  - Coordinator/worker TCP cluster (`celer cluster run` / `celer cluster worker`) with core-weighted or equal load partitioning, shared-secret authentication, and lossless V2 `HdrHistogram` merging.
   - JSON-RPC 2.0 stdio **MCP server** (`celer mcp`) with immutable startup guardrails, single-flight execution locks, and compact response hygiene for AI agents.
 
 ## Unified `~/.celer` Home Layout
@@ -39,19 +39,13 @@ All Celer configuration, run history, snapshots, reports, caches, and logs live 
 └── logs/         # Local log storage
 ```
 
-## Build & Features
+## Build
 
-All backends are **enabled by default** (`mimalloc`, `io-uring` on Linux, `http3`, and vendored `lua` 5.4 — no system `liblua` required):
+Every build always includes the full feature set (`mimalloc`, Linux `io_uring`, HTTP/3, and vendored Lua 5.4 — no system `liblua` required):
 
 ```bash
-# Build release binary with all features enabled
 cargo build --release -p celer-cli
-
-# Minimal build without optional backends
-cargo build --release -p celer-cli --no-default-features --features mimalloc
 ```
-
-The minimal build really does drop `io-uring`, `http3`, and `lua`: the optional backends are opt-in per crate, and `celer-cli` re-enables them through its own `io-uring` / `http3` / `lua` feature flags.
 
 ## Quickstart
 
@@ -75,7 +69,7 @@ cargo run --release -p celer-cli -- --rate 5000 -z 10s --warmup 2s --tag baselin
 cargo run --release -p celer-cli -- compare @tag:baseline @last
 
 # Automated capacity ramp with binary-search refinement
-cargo run --release -p celer-cli -- ramp --start 100 --step 100 --max 2000 --refine http://127.0.0.1:8080/
+cargo run --release -p celer-cli -- ramp --start 100 --step 100 --max-rps 2000 --refine http://127.0.0.1:8080/
 
 # Scaffold ./celer.toml and starter YAML / .hurl scenarios
 cargo run --release -p celer-cli -- init
@@ -95,8 +89,8 @@ Copy `celer.toml.example` to `~/.celer/celer.toml` (global) or `./celer.toml` (p
 | `0` | Benchmark completed and all thresholds / comparisons passed |
 | `1` | Runtime or I/O failure |
 | `2` | Invalid usage, parse error, or pre-socket guardrail violation |
+| `3` | Interrupted via `Ctrl-C` |
 | `4` | `--fail-if` threshold violation or statistically significant regression in `compare` |
-| `130` | Interrupted via `Ctrl-C` |
 
 ## Workspace Architecture
 
@@ -127,21 +121,10 @@ cargo test --workspace
 
 Dual-licensed under `MIT OR Apache-2.0`.
 
-## Benchmarks
+## Microbenchmarks
 
-Celer includes both Rust hot-path microbenchmarks (`cargo bench --workspace`) and an end-to-end comparative benchmark suite ([`benchmarks/`](./benchmarks/README.md)) comparing Celer against `oha`, `wrk`, `h2load`, `hey`, `autocannon`, and `ab` across 7 scenarios (HTTP/1.1 peak throughput, concurrency scaling, payload sizes, pipelining, HTTP/2 `h2c`, open-loop constant-rate pacing with Coordinated Omission correction, and POST JSON).
+Celer ships Rust hot-path microbenchmarks (Criterion) covering the engine reactor, the metrics aggregation path, and scenario rendering:
 
 ```bash
-# Enter reproducible Nix benchmark shell (includes wrk, oha, hey, h2load, ab, vegeta, python3)
-nix develop .#bench
-
-# Run Rust internal microbenchmarks
 cargo bench --workspace
-
-# Run full comparative benchmark suite and regenerate charts
-cargo build --release -p celer-cli
-python3 benchmarks/run_benchmarks.py --celer target/release/celer
-python3 benchmarks/generate_charts.py
 ```
-
-See [`benchmarks/RESULTS.md`](./benchmarks/RESULTS.md) for measured throughput, latency percentiles, Peak RSS memory footprints, and charts.

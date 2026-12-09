@@ -140,6 +140,12 @@ pub fn parse_yaml_workflow(
         let dur = humantime::parse_duration(st.duration.trim()).map_err(|e| {
             CelerError::ParseError(format!("invalid stage duration '{}': {e}", st.duration))
         })?;
+        if !st.target_rps.is_finite() || st.target_rps < 0.0 {
+            return Err(CelerError::ParseError(format!(
+                "stage target_rps must be finite and >= 0, got {}",
+                st.target_rps
+            )));
+        }
         let interp = match st
             .interpolation
             .as_deref()
@@ -147,8 +153,13 @@ pub fn parse_yaml_workflow(
             .to_ascii_lowercase()
             .as_str()
         {
+            "linear" => StageInterpolation::Linear,
             "step" => StageInterpolation::Step,
-            _ => StageInterpolation::Linear,
+            other => {
+                return Err(CelerError::ParseError(format!(
+                    "unknown stage interpolation '{other}'; expected 'linear' or 'step'"
+                )));
+            }
         };
         stages.push(LoadStage {
             duration: dur,
@@ -162,6 +173,12 @@ pub fn parse_yaml_workflow(
 
     if !doc.scenarios.is_empty() {
         for sc in doc.scenarios {
+            if !sc.weight.is_finite() || sc.weight < 0.0 {
+                return Err(CelerError::ParseError(format!(
+                    "scenario '{}' weight must be finite and >= 0, got {}",
+                    sc.name, sc.weight
+                )));
+            }
             let mut steps = Vec::with_capacity(sc.steps.len());
             for (idx, step) in sc.steps.into_iter().enumerate() {
                 steps.push(compile_yaml_step(
@@ -206,6 +223,7 @@ pub fn parse_yaml_workflow(
         feeders,
         scenarios,
         replay_schedule: None,
+        lua_script: None,
     };
 
     Ok(LoadedWorkflow {
@@ -237,7 +255,12 @@ fn compile_yaml_step(
                     "step {idx} uses relative path '{p}' without top-level 'base_url'"
                 ))
             })?;
-            format!("{}{}", base.as_str().trim_end_matches('/'), p)
+            let base_trimmed = base.as_str().trim_end_matches('/');
+            if p.starts_with('/') || p.starts_with('?') || p.starts_with('#') {
+                format!("{base_trimmed}{p}")
+            } else {
+                format!("{base_trimmed}/{p}")
+            }
         }
         (None, None) => {
             return Err(CelerError::ParseError(format!(
@@ -246,8 +269,10 @@ fn compile_yaml_step(
         }
     };
 
-    // Resolve a static placeholder URL for guardrail validation (replacing `{{...}}` with `placeholder`).
+    // Resolve a static placeholder URL for guardrail validation (replacing `{{...}}` with `placeholder`),
+    // while retaining the original template string for runtime substitution.
     let url_for_guardrail = sanitize_template_url(&raw_target)?;
+    let url_template = has_placeholders(&raw_target).then_some(raw_target.clone());
 
     let mut headers: Vec<(String, String)> = step.headers.into_iter().collect();
     let body_str = if let Some(json_val) = step.json {
@@ -325,6 +350,7 @@ fn compile_yaml_step(
         name,
         method: method_str,
         url: url_for_guardrail,
+        url_template,
         headers,
         body: Bytes::from(body_str.into_bytes()),
         compiled,

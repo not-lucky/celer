@@ -114,6 +114,10 @@ pub struct WorkerMetrics {
     pub fd_exhaustion_events: u64,
     pub port_exhaustion_events: u64,
 
+    /// Pre-allocated per-second completed request counts (indexed by elapsed second).
+    /// Placed beside hot counters so steady-state recording stays on the first 2–3 cache lines.
+    pub rps_series: Vec<u64>,
+
     /// Service latency (`completed_at - sent_at`) in nanoseconds.
     pub latency_raw: Histogram<u64>,
     /// Coordinated Omission corrected latency (`completed_at - scheduled_at`) in open-loop mode.
@@ -131,9 +135,6 @@ pub struct WorkerMetrics {
     pub status_counts: [u64; 600],
     pub other_status_counts: BTreeMap<u16, u64>,
     pub error_counts: [u64; 8],
-
-    /// Pre-allocated per-second completed request counts (indexed by elapsed second).
-    pub rps_series: Vec<u64>,
 
     /// Bounded ring buffer of recent failed/slow requests.
     pub recent_failures: VecDeque<SampledRequest>,
@@ -308,7 +309,12 @@ impl WorkerMetrics {
             }
         }
 
+        const MAX_RPS_SERIES_SECS: usize = 86_400;
         if elapsed_secs < self.rps_series.len() {
+            self.rps_series[elapsed_secs] += 1;
+        } else if elapsed_secs < MAX_RPS_SERIES_SECS {
+            let new_len = (elapsed_secs + 1).next_power_of_two().min(MAX_RPS_SERIES_SECS);
+            self.rps_series.resize(new_len, 0);
             self.rps_series[elapsed_secs] += 1;
         }
     }
@@ -361,16 +367,47 @@ impl WorkerMetrics {
         self.last_snap_completed = self.completed;
         self.last_snap_errors = self.failed;
 
+        let (p50_ns, p95_ns, p99_ns) = snapshot_quantiles(&self.latency_raw);
         let snap = WorkerSnapshot {
             worker_id: self.worker_id,
             elapsed_ns,
             delta_completed,
             delta_errors,
-            p50_ns: self.latency_raw.value_at_quantile(0.50),
-            p95_ns: self.latency_raw.value_at_quantile(0.95),
-            p99_ns: self.latency_raw.value_at_quantile(0.99),
+            p50_ns,
+            p95_ns,
+            p99_ns,
             active_connections,
         };
         let _ = producer.push(snap);
     }
+}
+
+/// Extracts `(p50, p95, p99)` in a single `iter_recorded()` pass instead of 3 separate scans.
+fn snapshot_quantiles(hist: &Histogram<u64>) -> (u64, u64, u64) {
+    let total = hist.len();
+    if total == 0 {
+        return (0, 0, 0);
+    }
+    let t50 = ((0.50 * total as f64).ceil() as u64).max(1);
+    let t95 = ((0.95 * total as f64).ceil() as u64).max(1);
+    let t99 = ((0.99 * total as f64).ceil() as u64).max(1);
+    let mut p50 = 0u64;
+    let mut p95 = 0u64;
+    let mut p99 = 0u64;
+    let mut cum = 0u64;
+    for v in hist.iter_recorded() {
+        cum += v.count_at_value();
+        let val = v.value_iterated_to();
+        if p50 == 0 && cum >= t50 {
+            p50 = val;
+        }
+        if p95 == 0 && cum >= t95 {
+            p95 = val;
+        }
+        if cum >= t99 {
+            p99 = val;
+            break;
+        }
+    }
+    (p50, p95, p99)
 }

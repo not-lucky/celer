@@ -176,6 +176,12 @@ pub async fn run_coordinator_on_listener(
     let weights = compute_worker_weights(&cores, coord_cfg.partition);
     let total_workers = workers.len();
 
+    let step_bodies: Vec<Vec<Vec<u8>>> = plan
+        .scenarios
+        .iter()
+        .map(|sc| sc.steps.iter().map(|st| st.body.to_vec()).collect())
+        .collect();
+
     for (idx, w) in workers.iter_mut().enumerate() {
         let part_cfg = partition_config_for_worker(run_cfg, idx, &weights);
         send_frame(
@@ -183,6 +189,7 @@ pub async fn run_coordinator_on_listener(
             &CoordinatorMsg::StartPlan {
                 config: Box::new(part_cfg),
                 plan: Box::new(plan.clone()),
+                step_bodies: step_bodies.clone(),
                 worker_index: idx,
                 total_workers,
             },
@@ -190,9 +197,20 @@ pub async fn run_coordinator_on_listener(
         .await?;
     }
 
-    // Wait for all workers to reply `WorkerReady`
+    // Wait for all workers to reply `WorkerReady` (bounded by explicit 15s timeout).
     for w in &mut workers {
-        match recv_frame::<_, WorkerMsg>(&mut w.stream).await? {
+        let ready_frame = tokio::time::timeout(
+            Duration::from_secs(15),
+            recv_frame::<_, WorkerMsg>(&mut w.stream),
+        )
+        .await
+        .map_err(|_| {
+            CelerError::RuntimeFailure(format!(
+                "timed out waiting for worker '{}' Ready response",
+                w.worker_id
+            ))
+        })??;
+        match ready_frame {
             Some(WorkerMsg::Ready { .. }) => {}
             Some(WorkerMsg::Rejected { worker_id, reason }) => {
                 return Err(CelerError::GuardrailViolation(format!(
@@ -221,6 +239,7 @@ pub async fn run_coordinator_on_listener(
         tokio::sync::mpsc::unbounded_channel::<(usize, String, WorkerEvent)>();
     let mut abort_txs = Vec::with_capacity(workers.len());
     let mut adjust_txs = Vec::with_capacity(workers.len());
+    let mut writer_tasks = Vec::with_capacity(workers.len());
     let mut io_tasks = Vec::with_capacity(workers.len());
 
     for (idx, w) in workers.into_iter().enumerate() {
@@ -239,6 +258,7 @@ pub async fn run_coordinator_on_listener(
                 }
             }
         });
+        writer_tasks.push(writer_task);
 
         let reader_task = tokio::spawn(async move {
             loop {
@@ -267,7 +287,6 @@ pub async fn run_coordinator_on_listener(
                     }
                 }
             }
-            writer_task.abort();
         });
         io_tasks.push(reader_task);
     }
@@ -275,13 +294,13 @@ pub async fn run_coordinator_on_listener(
 
     let mut final_reports: Vec<(String, RunReport)> = Vec::with_capacity(total_workers);
     let mut latest_snaps: Vec<Option<LiveSnapshot>> = vec![None; total_workers];
-    let mut partial_failure = false;
+    let mut lost_workers = 0usize;
     let mut last_rps = control.target_rps();
     let mut last_vus = control.target_vus();
     let mut ctrl_tick = tokio::time::interval(Duration::from_millis(250));
     ctrl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while final_reports.len() + usize::from(partial_failure) < total_workers {
+    while final_reports.len() + lost_workers < total_workers {
         tokio::select! {
             _ = cancel.cancelled() => {
                 for tx in &abort_txs {
@@ -327,6 +346,20 @@ pub async fn run_coordinator_on_listener(
                                         reason: format!("worker '{wid}' lost: {reason}"),
                                     });
                                 }
+                                // Close command channels so writer tasks flush queued Abort frames and exit.
+                                drop(abort_txs);
+                                drop(adjust_txs);
+                                let flush_deadline =
+                                    tokio::time::Instant::now() + Duration::from_millis(250);
+                                for mut wt in writer_tasks {
+                                    if tokio::time::timeout_at(flush_deadline, &mut wt)
+                                        .await
+                                        .is_err()
+                                    {
+                                        wt.abort();
+                                        let _ = wt.await;
+                                    }
+                                }
                                 for t in io_tasks {
                                     t.abort();
                                 }
@@ -335,7 +368,7 @@ pub async fn run_coordinator_on_listener(
                                 )));
                             }
                             OnWorkerLoss::Continue => {
-                                partial_failure = true;
+                                lost_workers += 1;
                             }
                         }
                     }
@@ -344,11 +377,28 @@ pub async fn run_coordinator_on_listener(
         }
     }
 
-    for t in io_tasks {
-        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    drop(abort_txs);
+    drop(adjust_txs);
+    for mut wt in writer_tasks {
+        if tokio::time::timeout(Duration::from_secs(2), &mut wt)
+            .await
+            .is_err()
+        {
+            wt.abort();
+            let _ = wt.await;
+        }
+    }
+    for mut t in io_tasks {
+        if tokio::time::timeout(Duration::from_secs(2), &mut t)
+            .await
+            .is_err()
+        {
+            t.abort();
+            let _ = t.await;
+        }
     }
 
-    merge_worker_reports(&final_reports, run_cfg, partial_failure)
+    merge_worker_reports(&final_reports, run_cfg, lost_workers > 0)
 }
 
 enum WorkerEvent {

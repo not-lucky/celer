@@ -591,22 +591,19 @@ async fn guardrails_and_engine_auto_selection_validation() {
     cfg.engine_mode = EngineMode::LeanHttp1;
     assert!(resolve_engine_mode(&cfg, &plan).is_err());
 
-    // HTTP/3 and io_uring resolution respects compiled feature flags (enabled by default)
+    // HTTP/3 is always compiled in; io_uring is always compiled in on Linux.
     cfg.engine_mode = EngineMode::Http3;
-    #[cfg(feature = "http3")]
     assert_eq!(resolve_engine_mode(&cfg, &plan).unwrap(), EngineMode::Http3);
-    #[cfg(not(feature = "http3"))]
-    assert!(resolve_engine_mode(&cfg, &plan).is_err());
 
     cfg.engine_mode = EngineMode::Auto;
     cfg.protocol.http2 = false;
     cfg.worker_model = WorkerModel::IoUring;
-    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    #[cfg(target_os = "linux")]
     assert_eq!(
         resolve_engine_mode(&cfg, &plan).unwrap(),
         EngineMode::LeanHttp1
     );
-    #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+    #[cfg(not(target_os = "linux"))]
     assert!(resolve_engine_mode(&cfg, &plan).is_err());
 
     // Pre-socket guardrail blocks unallowlisted host with exit code 2
@@ -754,4 +751,172 @@ async fn lean_http1_decompress_gzip_content_length_and_corrupt_error() {
     assert_eq!(report.throughput.total_completed, 8);
     assert_eq!(report.throughput.total_failed, 0);
     assert_eq!(report.status_codes.get(&200).copied(), Some(8));
+}
+
+#[tokio::test]
+async fn scenario_exec_runs_past_drain_timeout_without_premature_exit_or_panic() {
+    let cancel = CancellationToken::new();
+    let (addr, srv) = start_test_server(cancel.clone()).await.unwrap();
+    let yaml = format!(
+        "name: drain-duration-regression\nbase_url: http://{addr}\nsteps:\n  - name: step1\n    method: GET\n    path: /?size=16\n  - name: step2\n    method: GET\n    path: /?size=32\n"
+    );
+    let wf = celer_scenarios::parse_yaml_workflow(&yaml, None, true).unwrap();
+
+    let cfg = RunConfig {
+        load_model: LoadModel::ClosedLoop {
+            concurrency: 2,
+            think_time: None,
+        },
+        threads: Some(1),
+        duration: Some(Duration::from_millis(160)),
+        drain_timeout: Duration::from_millis(30), // strictly shorter than duration
+        max_requests: None,
+        ..Default::default()
+    };
+
+    let engine = CelerEngine::new();
+    let t0 = Instant::now();
+    let report = engine
+        .run(
+            &cfg,
+            &wf.plan,
+            &NoopMetricsSink,
+            &LiveControl::new(0.0, 2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("scenario run longer than drain_timeout must succeed");
+    let elapsed = t0.elapsed();
+
+    cancel.cancel();
+    let _ = srv.await;
+
+    assert!(
+        elapsed >= Duration::from_millis(130),
+        "scenario exited prematurely at {elapsed:?} (expected ~160ms)"
+    );
+    assert!(report.throughput.total_completed > 0);
+}
+
+#[tokio::test]
+async fn scenario_exec_preserves_yaml_dynamic_url_template() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let srv_cancel = cancel.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = srv_cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 { break; }
+                            let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                            let resp: &[u8] = if req.starts_with("GET /seed ") {
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"id\":\"42\"}"
+                            } else if req.starts_with("GET /items/42 ") {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                            } else {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nbad"
+                            };
+                            if sock.write_all(resp).await.is_err() { break; }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    // Relative path without leading slash + dynamic `{{item_id}}` placeholder.
+    let yaml = format!(
+        "name: dyn-url-test\nbase_url: http://{addr}\nsteps:\n  - name: seed\n    method: GET\n    path: seed\n    capture:\n      item_id: jsonpath:$.id\n  - name: fetch\n    method: GET\n    path: items/{{{{item_id}}}}\n    assert:\n      - status == 200\n"
+    );
+    let wf = celer_scenarios::parse_yaml_workflow(&yaml, None, true).unwrap();
+
+    let cfg = RunConfig {
+        load_model: LoadModel::ClosedLoop {
+            concurrency: 1,
+            think_time: None,
+        },
+        threads: Some(1),
+        duration: None,
+        max_requests: Some(4),
+        ..Default::default()
+    };
+
+    let engine = CelerEngine::new();
+    let report = engine
+        .run(
+            &cfg,
+            &wf.plan,
+            &NoopMetricsSink,
+            &LiveControl::new(0.0, 1),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("dynamic URL template scenario should succeed");
+
+    cancel.cancel();
+    let _ = srv.await;
+
+    assert_eq!(report.throughput.total_completed, 8);
+    assert_eq!(report.status_codes.get(&200).copied().unwrap_or(0), 8);
+    assert_eq!(report.status_codes.get(&404).copied().unwrap_or(0), 0);
+}
+
+#[tokio::test]
+async fn lua_exec_n_quota_completes_without_waiting_for_duration() {
+    let cancel = CancellationToken::new();
+    let (addr, srv) = start_test_server(cancel.clone()).await.unwrap();
+    let url = Url::parse(&format!("http://{addr}/")).unwrap();
+    let mut plan =
+        ScenarioPlan::single_request(http::Method::GET, url, vec![], Bytes::new(), true).unwrap();
+    plan.lua_script = Some(
+        r#"
+function request()
+    return { method = "GET", path = "/?size=8" }
+end
+"#
+        .to_string(),
+    );
+
+    let cfg = RunConfig {
+        load_model: LoadModel::ClosedLoop {
+            concurrency: 2,
+            think_time: None,
+        },
+        threads: Some(1),
+        max_requests: Some(6),
+        duration: Some(Duration::from_secs(30)), // Must exit immediately on quota, not wait 30s.
+        ..Default::default()
+    };
+
+    let engine = CelerEngine::new();
+    let t0 = Instant::now();
+    let report = engine
+        .run(
+            &cfg,
+            &plan,
+            &NoopMetricsSink,
+            &LiveControl::new(0.0, 2),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("lua -n quota run should succeed");
+    let elapsed = t0.elapsed();
+
+    cancel.cancel();
+    let _ = srv.await;
+
+    assert_eq!(report.throughput.total_completed, 6);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "lua -n run blocked on duration timer: elapsed={elapsed:?}"
+    );
 }

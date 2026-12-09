@@ -290,6 +290,10 @@ pub struct RunArgs {
     #[arg(short = 's', long = "scenario")]
     pub scenario_file: Option<PathBuf>,
 
+    /// Lua 5.4 script file (wrk-compatible setup/request/response/done hooks)
+    #[arg(long = "lua")]
+    pub lua_script: Option<PathBuf>,
+
     /// Enable HTTP/2 (ALPN h2 over TLS, or h2c prior knowledge over cleartext)
     #[arg(long = "http2")]
     pub http2: bool,
@@ -303,8 +307,8 @@ pub struct RunArgs {
     pub disable_keepalive: bool,
 
     /// HTTP/1.1 pipelining depth per connection (default: 1)
-    #[arg(long = "pipeline", default_value_t = 1)]
-    pub pipeline: usize,
+    #[arg(long = "pipeline")]
+    pub pipeline: Option<usize>,
 
     /// Maximum concurrent HTTP/2 streams per TCP connection
     #[arg(long = "h2-streams", default_value_t = 100)]
@@ -321,6 +325,10 @@ pub struct RunArgs {
     /// Skip TLS certificate verification (use for self-signed test servers)
     #[arg(short = 'k', long = "insecure")]
     pub insecure: bool,
+
+    /// Custom PEM CA certificate bundle for TLS/HTTP3 verification
+    #[arg(long = "cacert")]
+    pub cacert: Option<PathBuf>,
 
     /// Override TLS SNI hostname
     #[arg(long = "sni")]
@@ -772,9 +780,25 @@ pub struct ServerArgs {
     #[arg(long = "so-reuseport")]
     pub so_reuseport: bool,
 
-    /// Enable HTTP/2 (h2c) support alongside HTTP/1.1
-    #[arg(long = "http2", default_value_t = true)]
+    /// Enable HTTP/2 (h2c / ALPN h2) support alongside HTTP/1.1
+    #[arg(long = "http2", default_value_t = true, conflicts_with = "no_http2")]
     pub http2: bool,
+
+    /// Disable HTTP/2 (serve HTTP/1.1 only)
+    #[arg(long = "no-http2")]
+    pub no_http2: bool,
+
+    /// Path to PEM server certificate for HTTPS (TLS 1.3 / ALPN h2)
+    #[arg(long = "tls-cert")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Path to PEM private key for HTTPS
+    #[arg(long = "tls-key")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Enable HTTP/3 (QUIC) UDP listener alongside HTTPS (requires --tls-cert and --tls-key)
+    #[arg(long = "http3")]
+    pub http3: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -932,7 +956,11 @@ pub fn build_run_config_and_plan(args: &RunArgs) -> Result<(RunConfig, ScenarioP
         cfg.protocol.http3 = true;
     }
     cfg.protocol.keep_alive = !args.disable_keepalive;
-    cfg.protocol.pipeline = args.pipeline.max(1);
+    if let Some(pl) = args.pipeline {
+        cfg.protocol.pipeline = pl.max(1);
+    } else {
+        cfg.protocol.pipeline = cfg.protocol.pipeline.max(1);
+    }
     cfg.protocol.h2_max_concurrent_streams = args.h2_streams.max(1);
     cfg.protocol.follow_redirects = args.follow_redirects;
     cfg.protocol.decompress = args.decompress;
@@ -940,6 +968,7 @@ pub fn build_run_config_and_plan(args: &RunArgs) -> Result<(RunConfig, ScenarioP
 
     cfg.tls = TlsConfig {
         insecure: args.insecure,
+        cacert: args.cacert.clone(),
         sni: args.sni.clone(),
         session_resumption: !args.no_tls_resumption,
         ..Default::default()
@@ -978,6 +1007,7 @@ pub fn build_run_config_and_plan(args: &RunArgs) -> Result<(RunConfig, ScenarioP
     // Guardrail Tightening Rule (see ADR 0005).
     let toml_guardrails = Guardrails {
         allow_hosts: toml_cfg.guardrails.allow_hosts.clone(),
+        deny_all: false,
         max_rate: toml_cfg.guardrails.max_rate,
         max_concurrency: toml_cfg.guardrails.max_concurrency,
         max_requests: toml_cfg.guardrails.max_requests,
@@ -988,6 +1018,7 @@ pub fn build_run_config_and_plan(args: &RunArgs) -> Result<(RunConfig, ScenarioP
     };
     let cli_guardrails = Guardrails {
         allow_hosts: args.allow_host.clone(),
+        deny_all: false,
         max_rate: args.max_rate,
         max_concurrency: args.max_concurrency,
         max_requests: args.max_requests,
@@ -1011,7 +1042,16 @@ pub fn build_run_config_and_plan(args: &RunArgs) -> Result<(RunConfig, ScenarioP
     }
 
     // Build ScenarioPlan from explicit input flags OR smart positional auto-detection.
-    let plan = resolve_scenario_plan(args, &mut cfg)?;
+    let mut plan = resolve_scenario_plan(args, &mut cfg)?;
+    if let Some(lua_path) = &args.lua_script {
+        let src = std::fs::read_to_string(lua_path).map_err(|e| {
+            CelerError::InvalidConfig(format!(
+                "failed to read --lua '{}': {e}",
+                lua_path.display()
+            ))
+        })?;
+        plan.lua_script = Some(src);
+    }
     Ok((cfg, plan))
 }
 
@@ -1108,9 +1148,8 @@ fn resolve_scenario_plan(args: &RunArgs, cfg: &mut RunConfig) -> Result<Scenario
             path.display()
         ))),
         DetectedInput::Lua(path) => Err(CelerError::InvalidConfig(format!(
-            "cannot execute Lua script '{}': the `celer` runner executes compiled URL, curl, YAML, \
-             Hurl, and OpenAPI scenarios only; the isolated Lua 5.4 VM is available from the \
-             `celer-scenarios` crate behind its `lua` feature",
+            "detected Lua script '{}'; pass it with `--lua {} <BASE_URL>`",
+            path.display(),
             path.display()
         ))),
     }

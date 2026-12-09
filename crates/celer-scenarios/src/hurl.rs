@@ -64,8 +64,9 @@ pub fn parse_hurl_spec(
             CelerError::ParseError(format!("invalid HTTP method '{m_str}' in .hurl spec: {e}"))
         })?;
         let safe_url = sanitize_template_url(&u_str)?;
+        let url_template = has_placeholders(&u_str).then_some(u_str.clone());
 
-        let is_dynamic = has_placeholders(&u_str)
+        let is_dynamic = url_template.is_some()
             || has_placeholders(&body_str)
             || hdrs
                 .iter()
@@ -98,6 +99,7 @@ pub fn parse_hurl_spec(
             name: format!("hurl_step_{idx}_{m_str}"),
             method: m_str,
             url: safe_url,
+            url_template,
             headers: hdrs,
             body: Bytes::from(body_str.into_bytes()),
             compiled,
@@ -110,7 +112,7 @@ pub fn parse_hurl_spec(
 
     for raw_line in contents.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with('#') {
+        if section != Section::Body && trimmed.starts_with('#') {
             continue;
         }
 
@@ -136,7 +138,13 @@ pub fn parse_hurl_spec(
             continue;
         }
 
-        if let Some(status_rest) = trimmed.strip_prefix("HTTP ") {
+        if let Some(status_rest) = trimmed
+            .strip_prefix("HTTP ")
+            .or_else(|| trimmed.strip_prefix("HTTP/1.0 "))
+            .or_else(|| trimmed.strip_prefix("HTTP/1.1 "))
+            .or_else(|| trimmed.strip_prefix("HTTP/2 "))
+            .or_else(|| trimmed.strip_prefix("HTTP/3 "))
+        {
             let code_str = status_rest.split_whitespace().last().unwrap_or("").trim();
             if let Ok(code) = code_str.parse::<u16>() {
                 cur_assertions.push(AssertionRule {
@@ -230,6 +238,7 @@ pub fn parse_hurl_spec(
             steps,
         }],
         replay_schedule: None,
+        lua_script: None,
     };
     Ok((plan, vars))
 }
