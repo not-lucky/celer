@@ -340,7 +340,9 @@ pub fn parse_connect_to(spec: &str) -> Result<ConnectToOverride, CelerError> {
             None => (after_host, None),
         };
         let port: u16 = port_str.parse().map_err(|e| {
-            CelerError::ParseError(format!("invalid port '{port_str}' in --connect-to '{full_spec}': {e}"))
+            CelerError::ParseError(format!(
+                "invalid port '{port_str}' in --connect-to '{full_spec}': {e}"
+            ))
         })?;
         Ok((host, port, tail))
     }

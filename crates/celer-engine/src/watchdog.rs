@@ -20,7 +20,7 @@ pub struct WatchdogReport {
     pub saturation_reasons: Vec<String>,
 }
 
-/// Background generator self-saturation watchdog (see ADR 0003).
+/// Background generator self-saturation watchdog.
 ///
 /// Monitors:
 /// 1. Scheduler lag (10ms timer drift p99 > 5ms)

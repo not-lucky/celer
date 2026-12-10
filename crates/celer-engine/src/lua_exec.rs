@@ -41,7 +41,12 @@ pub async fn run_lua_plan(
     let base_url = plan
         .base_url
         .clone()
-        .or_else(|| plan.scenarios.first().and_then(|s| s.steps.first()).map(|st| st.url.clone()))
+        .or_else(|| {
+            plan.scenarios
+                .first()
+                .and_then(|s| s.steps.first())
+                .map(|st| st.url.clone())
+        })
         .ok_or_else(|| CelerError::InvalidConfig("Lua run requires a target base URL".into()))?;
 
     // Validate Lua script syntax up front before spawning workers.
@@ -49,7 +54,11 @@ pub async fn run_lua_plan(
 
     let dns = DnsCache::new(&base_url, &config.dns, &config.guardrails).await?;
     let tls = if base_url.scheme().eq_ignore_ascii_case("https") {
-        Some(TlsContext::build(&base_url, &config.tls, vec![b"http/1.1".to_vec()])?)
+        Some(TlsContext::build(
+            &base_url,
+            &config.tls,
+            vec![b"http/1.1".to_vec()],
+        )?)
     } else {
         None
     };
@@ -73,12 +82,17 @@ pub async fn run_lua_plan(
 
     let watchdog_counters = Arc::new(WatchdogCounters::default());
     let watchdog_stop = CancellationToken::new();
-    let watchdog = SaturationWatchdog::spawn(effective_workers, watchdog_counters.clone(), watchdog_stop.clone());
+    let watchdog = SaturationWatchdog::spawn(
+        effective_workers,
+        watchdog_counters.clone(),
+        watchdog_stop.clone(),
+    );
 
     let script_arc = Arc::new(script_src.to_string());
     let config_arc = Arc::new(config.clone());
     let core_ids = core_affinity::get_core_ids().unwrap_or_default();
-    let pin_cores = config.worker_model == celer_core::WorkerModel::ThreadPerCore && core_ids.len() > 2;
+    let pin_cores =
+        config.worker_model == celer_core::WorkerModel::ThreadPerCore && core_ids.len() > 2;
 
     let mut handles = Vec::with_capacity(effective_workers);
     for worker_idx in 0..effective_workers {
@@ -140,8 +154,8 @@ pub async fn run_lua_plan(
                                 stop_c.set(true);
                                 break;
                             }
-                            let secs = (clk_t.delta_as_nanos(run_start, clk_t.raw()) / 1_000_000_000)
-                                as usize;
+                            let secs = (clk_t.delta_as_nanos(run_start, clk_t.raw())
+                                / 1_000_000_000) as usize;
                             elapsed_c.set(secs);
                             let next = match deadline {
                                 Some(dl) => (now + Duration::from_millis(50)).min(dl),
@@ -226,7 +240,8 @@ pub async fn run_lua_plan(
                                 // Enforce pre-socket guardrails and prevent cross-origin host spoofing on base_url's socket.
                                 if cfg_v.guardrails.validate_url(&req_url).is_err()
                                     || req_url.host_str() != url_v.host_str()
-                                    || req_url.port_or_known_default() != url_v.port_or_known_default()
+                                    || req_url.port_or_known_default()
+                                        != url_v.port_or_known_default()
                                 {
                                     m_v.borrow_mut().record_error(
                                         0,
@@ -283,8 +298,8 @@ pub async fn run_lua_plan(
                     timer_task.abort();
                     let _ = timer_task.await;
 
-                    let elapsed_s = (clk_c.delta_as_nanos(run_start, clk_c.raw()) as f64 / 1e9)
-                        .max(1e-6);
+                    let elapsed_s =
+                        (clk_c.delta_as_nanos(run_start, clk_c.raw()) as f64 / 1e9).max(1e-6);
                     let final_m = Rc::try_unwrap(metrics)
                         .map_err(|_| CelerError::RuntimeFailure("metrics still borrowed".into()))?
                         .into_inner();
@@ -297,18 +312,19 @@ pub async fn run_lua_plan(
         handles.push(h);
     }
 
-    let worker_metrics = tokio::task::spawn_blocking(move || -> Result<Vec<WorkerMetrics>, CelerError> {
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            let m = h
-                .join()
-                .map_err(|_| CelerError::RuntimeFailure("lua worker panicked".into()))??;
-            out.push(m);
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(|e| CelerError::RuntimeFailure(format!("lua worker join error: {e}")))??;
+    let worker_metrics =
+        tokio::task::spawn_blocking(move || -> Result<Vec<WorkerMetrics>, CelerError> {
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                let m = h
+                    .join()
+                    .map_err(|_| CelerError::RuntimeFailure("lua worker panicked".into()))??;
+                out.push(m);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| CelerError::RuntimeFailure(format!("lua worker join error: {e}")))??;
 
     watchdog_stop.cancel();
     let wd_report = watchdog.finish().await;

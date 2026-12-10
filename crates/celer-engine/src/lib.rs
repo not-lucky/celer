@@ -56,7 +56,7 @@ impl CelerEngine {
     }
 }
 
-/// Resolves `EngineMode::Auto` to a concrete transport engine (see ADR 0002).
+/// Resolves `EngineMode::Auto` to a concrete transport engine.
 pub fn resolve_engine_mode(
     config: &RunConfig,
     plan: &ScenarioPlan,
@@ -233,9 +233,7 @@ impl CelerEngine {
         })?;
 
         let mut headers = HeaderMap::new();
-        if !is_h2_or_h3
-            && let Some(host) = url.host_str()
-        {
+        if !is_h2_or_h3 && let Some(host) = url.host_str() {
             let host_val = match url.port() {
                 Some(p) => format!("{host}:{p}"),
                 None => host.to_string(),
@@ -349,8 +347,7 @@ impl CelerEngine {
                 config.load_model,
                 LoadModel::ClosedLoop { think_time, .. }
                     if think_time.is_none_or(|tt| tt.min.is_zero())
-            )
-        {
+            ) {
             target.dns.cached_addrs()
         } else {
             None
@@ -1112,7 +1109,11 @@ async fn run_closed_loop_vu(
 ) {
     let mut sent = 0u64;
     let pipeline = target.pipeline_depth;
-    let mut pipe_out: Vec<Option<LeanResponse>> = if pipeline > 1 { vec![None; pipeline] } else { Vec::new() };
+    let mut pipe_out: Vec<Option<LeanResponse>> = if pipeline > 1 {
+        vec![None; pipeline]
+    } else {
+        Vec::new()
+    };
 
     #[cfg(target_os = "linux")]
     if config.worker_model == WorkerModel::IoUring
@@ -1613,7 +1614,9 @@ async fn run_closed_loop_vu(
                     Err((kind, phases, lat_ns)) => {
                         sent += 1;
                         if !warmup_active.get() {
-                            metrics.borrow_mut().record_error(sent, kind, lat_ns, &phases);
+                            metrics
+                                .borrow_mut()
+                                .record_error(sent, kind, lat_ns, &phases);
                         }
                     }
                 }
@@ -1843,13 +1846,13 @@ async fn run_open_loop_worker(
                     let mut lean_conn = if engine_used == EngineMode::LeanHttp1 {
                         {
                             let mut c = LeanConnection::new(
-                            tgt.dns.clone(),
-                            tgt.tls.clone(),
-                            cfg.protocol.local_addrs.clone(),
-                            wd.clone(),
-                            cfg.protocol.keep_alive,
-                            cfg.record_phase_timings,
-                        );
+                                tgt.dns.clone(),
+                                tgt.tls.clone(),
+                                cfg.protocol.local_addrs.clone(),
+                                wd.clone(),
+                                cfg.protocol.keep_alive,
+                                cfg.record_phase_timings,
+                            );
                             if cfg.protocol.decompress {
                                 c.set_decompress(true);
                             }
@@ -1936,7 +1939,11 @@ async fn run_open_loop_worker(
                                 )
                                 .await
                             } else {
-                                Err((TransportErrorKind::ProtocolError, PhaseTimings::default(), 0))
+                                Err((
+                                    TransportErrorKind::ProtocolError,
+                                    PhaseTimings::default(),
+                                    0,
+                                ))
                             }
                         } else {
                             let conn = hyper_conn.as_mut().unwrap();
@@ -2209,7 +2216,8 @@ async fn execute_hyper_with_redirects(
         let Ok(next_url) = current_url.join(&loc) else {
             break;
         };
-        if let Err(CelerError::GuardrailViolation(msg)) = config.guardrails.validate_url(&next_url) {
+        if let Err(CelerError::GuardrailViolation(msg)) = config.guardrails.validate_url(&next_url)
+        {
             return Err(RedirectExecError::GuardrailViolation(msg));
         }
 
@@ -2263,14 +2271,16 @@ async fn execute_hyper_with_redirects(
                     } else {
                         vec![b"http/1.1".to_vec()]
                     };
-                    Some(TlsContext::build(&next_url, &config.tls, alpn).map_err(|_| {
-                        let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
-                        RedirectExecError::Transport((
-                            TransportErrorKind::TlsError,
-                            first_phases,
-                            elapsed,
-                        ))
-                    })?)
+                    Some(
+                        TlsContext::build(&next_url, &config.tls, alpn).map_err(|_| {
+                            let elapsed = clock.delta_as_nanos(chain_start_raw, clock.raw());
+                            RedirectExecError::Transport((
+                                TransportErrorKind::TlsError,
+                                first_phases,
+                                elapsed,
+                            ))
+                        })?,
+                    )
                 } else {
                     None
                 };
@@ -2441,7 +2451,8 @@ async fn execute_lean_with_redirects(
         let Ok(next_url) = base_for_join.join(&loc) else {
             break;
         };
-        if let Err(CelerError::GuardrailViolation(msg)) = config.guardrails.validate_url(&next_url) {
+        if let Err(CelerError::GuardrailViolation(msg)) = config.guardrails.validate_url(&next_url)
+        {
             return Err(RedirectExecError::GuardrailViolation(msg));
         }
 

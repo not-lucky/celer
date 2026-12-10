@@ -4,6 +4,7 @@ use crate::lean_http1::LeanConnection;
 use crate::tls::TlsContext;
 use crate::watchdog::{SaturationWatchdog, WatchdogCounters};
 use bytes::{Bytes, BytesMut};
+use celer_core::TemplateSegment;
 use celer_core::{
     CelerError, CompiledRequest, EngineMode, LiveControl, LoadModel, MetricsSink, PhaseTimings,
     RunConfig, RunMetadata, RunReport, ScenarioPlan, ScenarioStep, ThinkTime, TransportErrorKind,
@@ -15,7 +16,6 @@ use celer_scenarios::{
     FeederStrategy, MmapFeeder, ResponseView, SlotValue, VarTable, compile_template,
     has_placeholders, render_template_slots,
 };
-use celer_core::TemplateSegment;
 use chrono::Utc;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Uri};
@@ -492,7 +492,13 @@ pub async fn run_scenario_plan(
 
         #[cfg(target_os = "linux")]
         if let ExecutionBundle::StaticLean(ref sb) = bnd
-            && matches!(cfg.load_model, LoadModel::ClosedLoop { think_time: None, .. })
+            && matches!(
+                cfg.load_model,
+                LoadModel::ClosedLoop {
+                    think_time: None,
+                    ..
+                }
+            )
             && let Some(ref reqs) = sb.uniform_single_origin_reqs
             && sb.origins.len() == 1
             && sb.origins[0].tls.is_none()
@@ -1287,8 +1293,7 @@ async fn run_scenario_vu(
                     );
 
                     if need_body {
-                        let parsed_json: Option<serde_json::Value> = if compiled_step.needs_json
-                        {
+                        let parsed_json: Option<serde_json::Value> = if compiled_step.needs_json {
                             serde_json::from_slice(&resp_body).ok()
                         } else {
                             None

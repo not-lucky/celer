@@ -313,13 +313,15 @@ impl WorkerMetrics {
         if elapsed_secs < self.rps_series.len() {
             self.rps_series[elapsed_secs] += 1;
         } else if elapsed_secs < MAX_RPS_SERIES_SECS {
-            let new_len = (elapsed_secs + 1).next_power_of_two().min(MAX_RPS_SERIES_SECS);
+            let new_len = (elapsed_secs + 1)
+                .next_power_of_two()
+                .min(MAX_RPS_SERIES_SECS);
             self.rps_series.resize(new_len, 0);
             self.rps_series[elapsed_secs] += 1;
         }
     }
 
-    /// Records a transport error. `CancelledOnDrain` is excluded from latency histograms (see ADR 0004).
+    /// Records a transport error. `CancelledOnDrain` is excluded from latency histograms.
     #[inline]
     pub fn record_error(
         &mut self,

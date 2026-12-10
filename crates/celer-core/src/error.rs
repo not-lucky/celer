@@ -2,7 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Deterministic semantic exit codes (see ADR 0005).
+/// Deterministic semantic exit codes.
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_RUNTIME_ERROR: i32 = 1;
 pub const EXIT_USAGE_OR_GUARDRAIL: i32 = 2;

@@ -130,7 +130,8 @@ impl DnsCache {
         let t0 = clock.raw();
         let fresh = self.resolve_fresh().await?;
         let elapsed_ns = clock.delta_as_nanos(t0, clock.raw());
-        let chosen = fresh.addrs[self.rr_cursor.fetch_add(1, Ordering::Relaxed) % fresh.addrs.len()];
+        let chosen =
+            fresh.addrs[self.rr_cursor.fetch_add(1, Ordering::Relaxed) % fresh.addrs.len()];
         if self.cache_mode == DnsCacheMode::Ttl {
             self.addrs.store(Arc::new(fresh));
         }

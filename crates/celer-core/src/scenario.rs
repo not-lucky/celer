@@ -185,7 +185,11 @@ pub fn build_http1_wire_request(
         CelerError::InvalidConfig(format!("target URL '{url}' is missing a hostname"))
     })?;
 
-    let path = if url.path().is_empty() { "/" } else { url.path() };
+    let path = if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    };
     let query = url.query();
 
     let mut has_host = false;
@@ -207,7 +211,12 @@ pub fn build_http1_wire_request(
         }
     }
 
-    let cap = 128 + path.len() + query.map_or(0, |q| q.len() + 1) + host.len() + extra_hdr_bytes + body.len();
+    let cap = 128
+        + path.len()
+        + query.map_or(0, |q| q.len() + 1)
+        + host.len()
+        + extra_hdr_bytes
+        + body.len();
     let mut buf = BytesMut::with_capacity(cap);
     buf.put_slice(method.as_str().as_bytes());
     buf.put_slice(b" ");

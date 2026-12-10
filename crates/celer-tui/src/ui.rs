@@ -76,7 +76,10 @@ fn draw_header(frame: &mut Frame, app: &TuiApp, area: Rect, mono: bool) {
         ),
         Span::raw(format!(
             "| {} {} [{} | {}] | ",
-            app.cfg.method, app.redacted_url(), app.cfg.protocol, app.cfg.engine_label
+            app.cfg.method,
+            app.redacted_url(),
+            app.cfg.protocol,
+            app.cfg.engine_label
         )),
         health,
     ]);

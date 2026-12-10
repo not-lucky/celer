@@ -5,8 +5,7 @@ use url::Url;
 fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'%')
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'%')
         })
     {
         s.to_string()

@@ -1,0 +1,214 @@
+name: Release (Linux)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - Cargo.toml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    name: Check Version Bump
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect workspace version bump
+        id: check
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+          import subprocess
+          import tomllib
+
+          def write_output(k: str, v: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{k}={v}\n")
+
+          def read_version_at(rev: str) -> str | None:
+              res = subprocess.run(
+                  ["git", "show", f"{rev}:Cargo.toml"],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  return None
+              data = tomllib.loads(res.stdout)
+              return data.get("workspace", {}).get("package", {}).get("version")
+
+          def parse_semver(ver: str) -> tuple[int, int, int, str]:
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", ver.strip())
+              if not m:
+                  raise ValueError(f"Invalid semver version in Cargo.toml: {ver!r}")
+              return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) or ""
+
+          before_sha = os.environ["BEFORE_SHA"]
+          current_sha = os.environ["CURRENT_SHA"]
+          zero_sha = "0" * 40
+
+          current_version = read_version_at(current_sha)
+          if not current_version:
+              print("No [workspace.package].version found in Cargo.toml; skipping release.")
+              write_output("should_release", "false")
+              raise SystemExit(0)
+
+          cur_parsed = parse_semver(current_version)
+          tag = f"v{current_version}"
+
+          if before_sha == zero_sha:
+              print(f"Initial branch push at {current_version} (not a version bump); skipping release.")
+              write_output("should_release", "false")
+              raise SystemExit(0)
+
+          previous_version = read_version_at(before_sha)
+          if not previous_version:
+              print("Previous commit had no [workspace.package].version; skipping release.")
+              write_output("should_release", "false")
+              raise SystemExit(0)
+
+          prev_parsed = parse_semver(previous_version)
+
+          if current_version == previous_version:
+              print(f"Cargo.toml changed without version bump (still {current_version}); skipping release.")
+              write_output("should_release", "false")
+              raise SystemExit(0)
+
+          # Ensure version actually increased (major, minor, patch, or prerelease -> stable)
+          cur_key = (cur_parsed[0], cur_parsed[1], cur_parsed[2], 1 if cur_parsed[3] == "" else 0, cur_parsed[3])
+          prev_key = (prev_parsed[0], prev_parsed[1], prev_parsed[2], 1 if prev_parsed[3] == "" else 0, prev_parsed[3])
+          if cur_key <= prev_key:
+              print(f"Version did not increase ({previous_version} -> {current_version}); skipping release.")
+              write_output("should_release", "false")
+              raise SystemExit(0)
+
+          # Check if tag already exists
+          tag_check = subprocess.run(
+              ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+              capture_output=True,
+              text=True,
+          )
+          if tag_check.returncode == 0:
+              print(f"Tag {tag} already exists; skipping release.")
+              write_output("should_release", "false")
+              raise SystemExit(0)
+
+          is_prerelease = "true" if cur_parsed[3] else "false"
+          print(f"Version bump detected: {previous_version} -> {current_version} (tag={tag}, prerelease={is_prerelease})")
+          write_output("should_release", "true")
+          write_output("version", current_version)
+          write_output("tag", tag)
+          write_output("is_prerelease", is_prerelease)
+          EOF
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release -p celer-cli --target ${{ matrix.target }}
+
+      - name: Verify binary
+        run: ./target/${{ matrix.target }}/release/celer --version
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/celer" dist/stage/celer
+          cp README.md dist/stage/README.md
+          cp celer.toml.example dist/stage/celer.toml.example
+          ARCHIVE="celer-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist/stage celer README.md celer.toml.example
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          rm -rf dist/stage
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: celer-linux-${{ matrix.arch }}
+          path: |
+            dist/celer-linux-${{ matrix.arch }}.tar.gz
+            dist/celer-linux-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [check-version, build-linux]
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA256 checksums
+        run: |
+          cd dist
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.check-version.outputs.is_prerelease }}
+        run: |
+          ARGS=(
+            release create "${TAG}"
+            --target "${{ github.sha }}"
+            --title "Celer ${TAG}"
+            --generate-notes
+          )
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          gh "${ARGS[@]}" dist/celer-linux-*.tar.gz dist/celer-linux-*.tar.gz.sha256 dist/SHA256SUMS.txt

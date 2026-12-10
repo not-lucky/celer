@@ -52,10 +52,9 @@ pub mod vm {
             let Some(ref key) = self.request_fn else {
                 return Ok(None);
             };
-            let req_fn: Function = self
-                .lua
-                .registry_value(key)
-                .map_err(|e| CelerError::RuntimeFailure(format!("Lua request() lookup error: {e}")))?;
+            let req_fn: Function = self.lua.registry_value(key).map_err(|e| {
+                CelerError::RuntimeFailure(format!("Lua request() lookup error: {e}"))
+            })?;
             let val: Value = req_fn
                 .call(())
                 .map_err(|e| CelerError::RuntimeFailure(format!("Lua request() error: {e}")))?;

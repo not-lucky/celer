@@ -1004,7 +1004,7 @@ pub fn build_run_config_and_plan(args: &RunArgs) -> Result<(RunConfig, ScenarioP
     cfg.save_history = !args.no_history;
     cfg.redact_secrets = !args.show_secrets;
 
-    // Guardrail Tightening Rule (see ADR 0005).
+    // Guardrail Tightening Rule.
     let toml_guardrails = Guardrails {
         allow_hosts: toml_cfg.guardrails.allow_hosts.clone(),
         deny_all: false,

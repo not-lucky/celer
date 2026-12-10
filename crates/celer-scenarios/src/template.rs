@@ -148,7 +148,11 @@ impl SlotValue {
     /// Returns the assigned string value if the slot is currently set, or `None` if unset.
     #[inline]
     pub fn as_str(&self) -> Option<&str> {
-        if self.set { Some(self.val.as_str()) } else { None }
+        if self.set {
+            Some(self.val.as_str())
+        } else {
+            None
+        }
     }
 }
 

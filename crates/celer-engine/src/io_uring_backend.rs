@@ -254,8 +254,10 @@ pub mod linux {
                             received >= hdr_len + cl
                         }
                         crate::lean_http1::BodyFraming::Chunked => {
-                            crate::lean_http1::try_drain_chunked_in_slice(&self.read_buf[hdr_len..received])
-                                .is_ok_and(|c| c.is_some())
+                            crate::lean_http1::try_drain_chunked_in_slice(
+                                &self.read_buf[hdr_len..received],
+                            )
+                            .is_ok_and(|c| c.is_some())
                         }
                         crate::lean_http1::BodyFraming::UntilEof => {
                             until_eof_status = Some(status);

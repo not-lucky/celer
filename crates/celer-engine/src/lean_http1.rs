@@ -4,11 +4,11 @@ use crate::watchdog::WatchdogCounters;
 use bytes::Bytes;
 use celer_core::{PhaseTimings, TransportErrorKind};
 use flate2::write::GzDecoder;
-use std::io::Write as _;
 use quanta::Clock;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::future::Future;
 use std::io::ErrorKind;
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -178,9 +178,9 @@ impl LazyTimeout {
                         let remaining_ns = timeout_ns - elapsed_ns;
                         self.armed_timeout = Duration::from_nanos(remaining_ns);
                         self.armed_start_raw = now_raw;
-                        sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + Duration::from_nanos(remaining_ns));
+                        sleep.as_mut().reset(
+                            tokio::time::Instant::now() + Duration::from_nanos(remaining_ns),
+                        );
                     }
                 }
             }
@@ -529,7 +529,9 @@ impl LeanConnection {
     ) -> Result<(u16, u64, bool, u64), TransportErrorKind> {
         if !capture_headers && !capture_body {
             let sp = self.record_phase_timings;
-            return self.read_single_response(clock, t_after_write, phases, sp).await;
+            return self
+                .read_single_response(clock, t_after_write, phases, sp)
+                .await;
         }
         if self.read_buf.is_empty() {
             self.read_buf.resize(LEAN_READ_BUF_SIZE, 0);
@@ -753,7 +755,12 @@ impl LeanConnection {
             }
             now
         };
-        Ok((status_code, header_len as u64 + body_bytes, server_keep_alive, end_raw))
+        Ok((
+            status_code,
+            header_len as u64 + body_bytes,
+            server_keep_alive,
+            end_raw,
+        ))
     }
 
     /// Executes a pipelined batch of `pipeline_depth` identical pre-serialized requests in a single write.
@@ -1053,166 +1060,169 @@ impl LeanConnection {
                 .await
                 .map_err(|e| classify_io_error(&e, &self.watchdog_counters))?;
 
-            let outcome = SHARED_READ_BUF.with(|cell| -> Result<SharedOutcome, TransportErrorKind> {
-                let mut shared = cell.borrow_mut();
-                let n = match tcp.try_read(&mut shared[..]) {
-                    Ok(0) => return Err(TransportErrorKind::TcpReset),
-                    Ok(n) => n,
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                        return Ok(SharedOutcome::WouldBlock);
-                    }
-                    Err(e) => return Err(classify_io_error(&e, &self.watchdog_counters)),
-                };
+            let outcome =
+                SHARED_READ_BUF.with(|cell| -> Result<SharedOutcome, TransportErrorKind> {
+                    let mut shared = cell.borrow_mut();
+                    let n = match tcp.try_read(&mut shared[..]) {
+                        Ok(0) => return Err(TransportErrorKind::TcpReset),
+                        Ok(n) => n,
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                            return Ok(SharedOutcome::WouldBlock);
+                        }
+                        Err(e) => return Err(classify_io_error(&e, &self.watchdog_counters)),
+                    };
 
-                let first_byte_raw = if sample_phases {
-                    let now = clock.raw();
-                    phases.ttfb_ns = clock.delta_as_nanos(t_after_write, now);
-                    Some(now)
-                } else {
-                    None
-                };
+                    let first_byte_raw = if sample_phases {
+                        let now = clock.raw();
+                        phases.ttfb_ns = clock.delta_as_nanos(t_after_write, now);
+                        Some(now)
+                    } else {
+                        None
+                    };
 
-                let Some((status_code, header_len, framing, server_keep_alive, is_gzip)) =
-                    parse_response_headers(&shared[..n])?
-                else {
-                    // Partial headers: spill into per-connection buffer and let fallback finish.
-                    let need_cap = n.max(LEAN_READ_BUF_SIZE);
-                    if self.read_buf.len() < need_cap {
-                        self.read_buf.resize(need_cap, 0);
-                    }
-                    self.read_buf[..n].copy_from_slice(&shared[..n]);
-                    self.filled = n;
-                    self.consumed = 0;
-                    return Ok(SharedOutcome::SpilledToFallback);
-                };
+                    let Some((status_code, header_len, framing, server_keep_alive, is_gzip)) =
+                        parse_response_headers(&shared[..n])?
+                    else {
+                        // Partial headers: spill into per-connection buffer and let fallback finish.
+                        let need_cap = n.max(LEAN_READ_BUF_SIZE);
+                        if self.read_buf.len() < need_cap {
+                            self.read_buf.resize(need_cap, 0);
+                        }
+                        self.read_buf[..n].copy_from_slice(&shared[..n]);
+                        self.filled = n;
+                        self.consumed = 0;
+                        return Ok(SharedOutcome::SpilledToFallback);
+                    };
 
-                if self.capture_redirect {
-                    self.has_redirect_location =
-                        matches!(status_code, 301..=303 | 307 | 308)
+                    if self.capture_redirect {
+                        self.has_redirect_location = matches!(status_code, 301..=303 | 307 | 308)
                             && extract_location_header_into(
                                 &shared[..header_len],
                                 &mut self.last_redirect_location,
                             );
-                }
+                    }
 
-                let decompress_body = self.decompress && is_gzip;
-                match framing {
-                    BodyFraming::ContentLength(len) => {
-                        let avail = n - header_len;
-                        let take = avail.min(len);
-                        let consumed = header_len + take;
-                        let mut remaining = len - take;
-                        if remaining == 0 {
-                            if decompress_body && len > 0 {
-                                decompress_gzip_slice(&shared[header_len..consumed])?;
-                            }
-                            if consumed < n {
-                                // Pipelined/extra bytes: spill only the unconsumed tail.
-                                let tail = n - consumed;
-                                let need_cap = tail.max(LEAN_READ_BUF_SIZE);
+                    let decompress_body = self.decompress && is_gzip;
+                    match framing {
+                        BodyFraming::ContentLength(len) => {
+                            let avail = n - header_len;
+                            let take = avail.min(len);
+                            let consumed = header_len + take;
+                            let mut remaining = len - take;
+                            if remaining == 0 {
+                                if decompress_body && len > 0 {
+                                    decompress_gzip_slice(&shared[header_len..consumed])?;
+                                }
+                                if consumed < n {
+                                    // Pipelined/extra bytes: spill only the unconsumed tail.
+                                    let tail = n - consumed;
+                                    let need_cap = tail.max(LEAN_READ_BUF_SIZE);
+                                    if self.read_buf.len() < need_cap {
+                                        self.read_buf.resize(need_cap, 0);
+                                    }
+                                    self.read_buf[..tail].copy_from_slice(&shared[consumed..n]);
+                                    self.filled = tail;
+                                    self.consumed = 0;
+                                }
+                                Ok(SharedOutcome::Complete {
+                                    status_code,
+                                    total_bytes: header_len as u64 + len as u64,
+                                    keep_alive: server_keep_alive,
+                                    first_byte_raw,
+                                })
+                            } else if decompress_body {
+                                // Multi-read gzip response: spill into fallback where streaming GzDecoder runs.
+                                let need_cap = n.max(LEAN_READ_BUF_SIZE);
                                 if self.read_buf.len() < need_cap {
                                     self.read_buf.resize(need_cap, 0);
                                 }
-                                self.read_buf[..tail].copy_from_slice(&shared[consumed..n]);
-                                self.filled = tail;
+                                self.read_buf[..n].copy_from_slice(&shared[..n]);
+                                self.filled = n;
                                 self.consumed = 0;
-                            }
-                            Ok(SharedOutcome::Complete {
-                                status_code,
-                                total_bytes: header_len as u64 + len as u64,
-                                keep_alive: server_keep_alive,
-                                first_byte_raw,
-                            })
-                        } else if decompress_body {
-                            // Multi-read gzip response: spill into fallback where streaming GzDecoder runs.
-                            let need_cap = n.max(LEAN_READ_BUF_SIZE);
-                            if self.read_buf.len() < need_cap {
-                                self.read_buf.resize(need_cap, 0);
-                            }
-                            self.read_buf[..n].copy_from_slice(&shared[..n]);
-                            self.filled = n;
-                            self.consumed = 0;
-                            Ok(SharedOutcome::SpilledToFallback)
-                        } else {
-                            // Tightly drain any additional bytes already buffered in the kernel socket
-                            // before releasing the SHARED_READ_BUF borrow.
-                            let mut taken = take as u64;
-                            while remaining > 0 {
-                                let max_read = remaining.min(shared.len());
-                                match tcp.try_read(&mut shared[..max_read]) {
-                                    Ok(0) => return Err(TransportErrorKind::TcpReset),
-                                    Ok(m) => {
-                                        remaining -= m;
-                                        taken += m as u64;
-                                    }
-                                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                                    Err(e) => {
-                                        return Err(classify_io_error(&e, &self.watchdog_counters));
+                                Ok(SharedOutcome::SpilledToFallback)
+                            } else {
+                                // Tightly drain any additional bytes already buffered in the kernel socket
+                                // before releasing the SHARED_READ_BUF borrow.
+                                let mut taken = take as u64;
+                                while remaining > 0 {
+                                    let max_read = remaining.min(shared.len());
+                                    match tcp.try_read(&mut shared[..max_read]) {
+                                        Ok(0) => return Err(TransportErrorKind::TcpReset),
+                                        Ok(m) => {
+                                            remaining -= m;
+                                            taken += m as u64;
+                                        }
+                                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                                        Err(e) => {
+                                            return Err(classify_io_error(
+                                                &e,
+                                                &self.watchdog_counters,
+                                            ));
+                                        }
                                     }
                                 }
+                                if remaining == 0 {
+                                    Ok(SharedOutcome::Complete {
+                                        status_code,
+                                        total_bytes: header_len as u64 + taken,
+                                        keep_alive: server_keep_alive,
+                                        first_byte_raw,
+                                    })
+                                } else {
+                                    Ok(SharedOutcome::DrainContentLength {
+                                        status_code,
+                                        header_len: header_len as u64,
+                                        already_taken: taken,
+                                        remaining,
+                                        keep_alive: server_keep_alive,
+                                        first_byte_raw,
+                                    })
+                                }
                             }
-                            if remaining == 0 {
+                        }
+                        BodyFraming::Chunked => {
+                            if !decompress_body
+                                && let Some((chunk_bytes, end_off)) =
+                                    try_drain_chunked_in_slice(&shared[header_len..n])?
+                            {
+                                let consumed = header_len + end_off;
+                                if consumed < n {
+                                    let tail = n - consumed;
+                                    let need_cap = tail.max(LEAN_READ_BUF_SIZE);
+                                    if self.read_buf.len() < need_cap {
+                                        self.read_buf.resize(need_cap, 0);
+                                    }
+                                    self.read_buf[..tail].copy_from_slice(&shared[consumed..n]);
+                                    self.filled = tail;
+                                    self.consumed = 0;
+                                }
                                 Ok(SharedOutcome::Complete {
                                     status_code,
-                                    total_bytes: header_len as u64 + taken,
+                                    total_bytes: header_len as u64 + chunk_bytes,
                                     keep_alive: server_keep_alive,
                                     first_byte_raw,
                                 })
                             } else {
-                                Ok(SharedOutcome::DrainContentLength {
-                                    status_code,
-                                    header_len: header_len as u64,
-                                    already_taken: taken,
-                                    remaining,
-                                    keep_alive: server_keep_alive,
-                                    first_byte_raw,
-                                })
-                            }
-                        }
-                    }
-                    BodyFraming::Chunked => {
-                        if !decompress_body
-                            && let Some((chunk_bytes, end_off)) =
-                                try_drain_chunked_in_slice(&shared[header_len..n])?
-                        {
-                            let consumed = header_len + end_off;
-                            if consumed < n {
-                                let tail = n - consumed;
-                                let need_cap = tail.max(LEAN_READ_BUF_SIZE);
+                                // Multi-read chunked response: spill into per-connection buffer.
+                                let need_cap = n.max(LEAN_READ_BUF_SIZE);
                                 if self.read_buf.len() < need_cap {
                                     self.read_buf.resize(need_cap, 0);
                                 }
-                                self.read_buf[..tail].copy_from_slice(&shared[consumed..n]);
-                                self.filled = tail;
+                                self.read_buf[..n].copy_from_slice(&shared[..n]);
+                                self.filled = n;
                                 self.consumed = 0;
+                                Ok(SharedOutcome::SpilledToFallback)
                             }
-                            Ok(SharedOutcome::Complete {
-                                status_code,
-                                total_bytes: header_len as u64 + chunk_bytes,
-                                keep_alive: server_keep_alive,
-                                first_byte_raw,
-                            })
-                        } else {
-                            // Multi-read chunked response: spill into per-connection buffer.
-                            let need_cap = n.max(LEAN_READ_BUF_SIZE);
-                            if self.read_buf.len() < need_cap {
-                                self.read_buf.resize(need_cap, 0);
-                            }
-                            self.read_buf[..n].copy_from_slice(&shared[..n]);
-                            self.filled = n;
-                            self.consumed = 0;
-                            Ok(SharedOutcome::SpilledToFallback)
                         }
+                        BodyFraming::UntilEof => Ok(SharedOutcome::DrainUntilEof {
+                            status_code,
+                            header_len: header_len as u64,
+                            already_taken: (n - header_len) as u64,
+                            keep_alive: server_keep_alive,
+                            first_byte_raw,
+                        }),
                     }
-                    BodyFraming::UntilEof => Ok(SharedOutcome::DrainUntilEof {
-                        status_code,
-                        header_len: header_len as u64,
-                        already_taken: (n - header_len) as u64,
-                        keep_alive: server_keep_alive,
-                        first_byte_raw,
-                    }),
-                }
-            })?;
+                })?;
 
             match outcome {
                 SharedOutcome::WouldBlock => continue,
@@ -1241,26 +1251,30 @@ impl LeanConnection {
                         tcp.readable()
                             .await
                             .map_err(|e| classify_io_error(&e, &self.watchdog_counters))?;
-                        let drained = SHARED_READ_BUF.with(|cell| -> Result<bool, TransportErrorKind> {
-                            let mut shared = cell.borrow_mut();
-                            while remaining > 0 {
-                                let max_read = remaining.min(shared.len());
-                                match tcp.try_read(&mut shared[..max_read]) {
-                                    Ok(0) => return Err(TransportErrorKind::TcpReset),
-                                    Ok(n) => {
-                                        remaining -= n;
-                                        already_taken += n as u64;
-                                    }
-                                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                                        return Ok(false);
-                                    }
-                                    Err(e) => {
-                                        return Err(classify_io_error(&e, &self.watchdog_counters));
+                        let drained =
+                            SHARED_READ_BUF.with(|cell| -> Result<bool, TransportErrorKind> {
+                                let mut shared = cell.borrow_mut();
+                                while remaining > 0 {
+                                    let max_read = remaining.min(shared.len());
+                                    match tcp.try_read(&mut shared[..max_read]) {
+                                        Ok(0) => return Err(TransportErrorKind::TcpReset),
+                                        Ok(n) => {
+                                            remaining -= n;
+                                            already_taken += n as u64;
+                                        }
+                                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                                            return Ok(false);
+                                        }
+                                        Err(e) => {
+                                            return Err(classify_io_error(
+                                                &e,
+                                                &self.watchdog_counters,
+                                            ));
+                                        }
                                     }
                                 }
-                            }
-                            Ok(true)
-                        })?;
+                                Ok(true)
+                            })?;
                         if drained {
                             break;
                         }
@@ -1730,7 +1744,9 @@ pub(crate) type ParsedResponseHead = (u16, usize, BodyFraming, bool, bool);
 
 /// Fast zero-init HTTP/1.1 response header parser using SIMD `memchr`, with `httparse` fallback.
 #[inline]
-pub(crate) fn parse_response_headers(buf: &[u8]) -> Result<Option<ParsedResponseHead>, TransportErrorKind> {
+pub(crate) fn parse_response_headers(
+    buf: &[u8],
+) -> Result<Option<ParsedResponseHead>, TransportErrorKind> {
     if buf.len() >= 16 && &buf[..7] == b"HTTP/1." {
         let ver_byte = buf[7];
         if (ver_byte == b'1' || ver_byte == b'0') && buf[8] == b' ' {
@@ -2081,7 +2097,9 @@ pub(crate) fn parse_hex_chunk_size(bytes: &[u8]) -> Option<usize> {
 /// Attempts to parse and drain a complete HTTP/1.1 chunked body synchronously from `buf`.
 /// Returns `Ok(Some((wire_bytes, end_offset)))` if complete, `Ok(None)` if more bytes are needed.
 #[inline]
-pub(crate) fn try_drain_chunked_in_slice(buf: &[u8]) -> Result<Option<(u64, usize)>, TransportErrorKind> {
+pub(crate) fn try_drain_chunked_in_slice(
+    buf: &[u8],
+) -> Result<Option<(u64, usize)>, TransportErrorKind> {
     let mut pos = 0usize;
     loop {
         let Some(rel_end) = find_crlf(&buf[pos..]) else {

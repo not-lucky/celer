@@ -14,11 +14,11 @@ use celer_core::CelerError;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use rand::Rng;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::future::Future;
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -319,7 +319,9 @@ fn build_rustls_server_config(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CelerError::InvalidConfig(format!("invalid PEM in --tls-cert: {e}")))?;
     if certs.is_empty() {
-        return Err(CelerError::InvalidConfig("no certificates found in --tls-cert".into()));
+        return Err(CelerError::InvalidConfig(
+            "no certificates found in --tls-cert".into(),
+        ));
     }
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| CelerError::InvalidConfig(format!("failed to read --tls-key: {e}")))?;
@@ -346,8 +348,9 @@ async fn serve_http3(
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
         .map_err(|e| CelerError::InvalidConfig(format!("QUIC server TLS config error: {e}")))?;
     let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-    let endpoint = quinn::Endpoint::server(server_cfg, listen)
-        .map_err(|e| CelerError::RuntimeFailure(format!("failed to bind QUIC UDP {listen}: {e}")))?;
+    let endpoint = quinn::Endpoint::server(server_cfg, listen).map_err(|e| {
+        CelerError::RuntimeFailure(format!("failed to bind QUIC UDP {listen}: {e}"))
+    })?;
 
     loop {
         tokio::select! {

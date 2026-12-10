@@ -28,7 +28,7 @@ Project-specific rules, architecture, toolchain, and verification commands for *
 - `crates/celer-cli`: CLI entry point (`mimalloc` global allocator). Uses zero Tokio runtime for pure sync commands (`report`, `plot`, `compare`, `history`, `schema`, `doctor`, `init`, `completions`), a lightweight `current_thread` runtime for load/probe commands (`run`, `attack`, `ping`, `ramp`, `replay`, `openapi`), and a multi-thread runtime only for `server`, `cluster`, and `mcp`.
 
 ## 3. Core Invariants & Guardrails (Do Not Break)
-See `docs/decisions/README.md` (ADRs 0001–0010) for full rationale. Key hard invariants:
+Key hard invariants:
 1. **Zero-Allocation Hot-Path Gate:** `crates/celer-engine/tests/zero_alloc_hotpath.rs` asserts `0` heap allocations across 10,000 steady-state HTTP/1.1 parse + `WorkerMetrics::record_success` iterations. Any change to `WorkerMetrics::new` initial histogram bounds must keep typical latencies (e.g. 23 µs) within initial bounds so no resize occurs on the hot path.
 2. **Pre-Socket Guardrails:** All target URLs and every redirect `Location` hop must pass `Guardrails::validate_pre_flight` / `validate_url` and `validate_resolved_ip` before opening sockets.
 3. **Coordinated Omission Accounting:** In open-loop mode, `raw_latency_ns + queue_delay_ns` is recorded directly into `latency_co`; never also pass `expected_interval_ns` to `record_correct` in open-loop mode (prevents double-counting). `CancelledOnDrain` errors must remain excluded from latency histograms.

@@ -363,7 +363,7 @@ fn cidr_contains_cidr(outer: &str, inner: &str) -> Option<bool> {
 const _: fn(Ipv4Addr) -> u32 = u32::from;
 const _: fn(Ipv6Addr) -> u128 = u128::from;
 
-/// Automatic secret redaction for sensitive headers (see ADR 0005).
+/// Automatic secret redaction for sensitive headers.
 pub fn redact_header_value(name: &str, value: &str, redact: bool) -> String {
     if !redact {
         return value.to_string();
@@ -668,8 +668,16 @@ mod tests {
         broad.tighten_with(&narrow);
         assert!(!broad.deny_all);
         assert_eq!(broad.allow_hosts, vec!["10.1.0.0/16".to_string()]);
-        assert!(broad.validate_url(&Url::parse("http://10.1.2.3/").unwrap()).is_ok());
-        assert!(broad.validate_url(&Url::parse("http://10.2.0.1/").unwrap()).is_err());
+        assert!(
+            broad
+                .validate_url(&Url::parse("http://10.1.2.3/").unwrap())
+                .is_ok()
+        );
+        assert!(
+            broad
+                .validate_url(&Url::parse("http://10.2.0.1/").unwrap())
+                .is_err()
+        );
 
         // Symmetric order: narrow tightened with broad also keeps narrow.
         let mut narrow2 = Guardrails {

@@ -2459,25 +2459,25 @@ fn handle_spilled_read(
                     return ReadStep::StillReading;
                 }
             } else {
-            // SAFETY: `fd` is owned by this slot.
-            unsafe {
-                libc::close(fd);
-            }
-            slot.clear_spill(cold);
-            if !warmup_active {
-                metrics.record_error(
-                    req_id,
-                    classify_io_error(&err, counters),
-                    clock.delta_as_nanos(start_raw, clock.raw()),
-                    if sample_phases || slot.first_req_on_conn {
-                        &cold.phases
-                    } else {
-                        &REUSED_ZERO_PHASES
-                    },
-                );
-            }
-            slot.state = ConnState::Idle;
-            return ReadStep::ClosedOrFailed;
+                // SAFETY: `fd` is owned by this slot.
+                unsafe {
+                    libc::close(fd);
+                }
+                slot.clear_spill(cold);
+                if !warmup_active {
+                    metrics.record_error(
+                        req_id,
+                        classify_io_error(&err, counters),
+                        clock.delta_as_nanos(start_raw, clock.raw()),
+                        if sample_phases || slot.first_req_on_conn {
+                            &cold.phases
+                        } else {
+                            &REUSED_ZERO_PHASES
+                        },
+                    );
+                }
+                slot.state = ConnState::Idle;
+                return ReadStep::ClosedOrFailed;
             }
         } else if n_raw == 0 {
             if cold.spill_consumed < cold.spill_filled {
@@ -2784,7 +2784,8 @@ fn handle_spilled_read(
             BodyFraming::UntilEof => {
                 if peer_eof {
                     let avail = &slice[header_len..];
-                    if decompress_body && !avail.is_empty()
+                    if decompress_body
+                        && !avail.is_empty()
                         && let Err(kind) = decompress_gzip_slice(avail)
                     {
                         // SAFETY: `fd` is owned by this slot.

@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// Immutable startup security policy for `celer mcp` (see ADR 0010).
+/// Immutable startup security policy for `celer mcp`.
 #[derive(Debug, Clone)]
 pub struct McpPolicy {
     pub guardrails: Guardrails,
@@ -471,7 +471,9 @@ impl McpServer {
         let start_rps = input.start_rps.unwrap_or(50.0);
         let step_rps = input.step_rps.unwrap_or(50.0);
         if !start_rps.is_finite() || start_rps <= 0.0 || !step_rps.is_finite() || step_rps <= 0.0 {
-            return Err(McpToolError::invalid("start_rps and step_rps must be finite and > 0"));
+            return Err(McpToolError::invalid(
+                "start_rps and step_rps must be finite and > 0",
+            ));
         }
         let max_rps = input
             .max_rps
@@ -496,9 +498,8 @@ impl McpServer {
         if let Some(max_dur) = self.policy.guardrails.max_duration {
             // Match `run_capacity_ramp` step increment (`step_rps.max(1.0)`) and `+ 1e-6` boundary tolerance.
             let eff_step = step_rps.max(1.0);
-            let discover_steps = ((((max_rps - start_rps) + 1e-6) / eff_step)
-                .floor()
-                .max(0.0) as u64)
+            let discover_steps = ((((max_rps - start_rps) + 1e-6) / eff_step).floor().max(0.0)
+                as u64)
                 .saturating_add(1);
             let total_steps = discover_steps.saturating_add(max_refine_steps as u64);
             let total_est = u32::try_from(total_steps)
@@ -671,7 +672,7 @@ impl McpServer {
     }
 }
 
-/// MCP Response Hygiene (see ADR 0010):
+/// MCP Response Hygiene:
 /// Omits raw base64 histogram blobs from inline JSON while surfacing verdict fields at top level.
 fn compact_mcp_report(
     report: &RunReport,

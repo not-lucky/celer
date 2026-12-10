@@ -91,18 +91,20 @@ impl TlsContext {
         }
         let provider: Arc<CryptoProvider> = Arc::new(base_provider);
 
-        let versions: Vec<&'static rustls::SupportedProtocolVersion> =
-            match (tls_cfg.min_version, tls_cfg.max_version) {
-                (Some(TlsVersion::Tls13), Some(TlsVersion::Tls12)) => {
-                    return Err(CelerError::InvalidConfig(
+        let versions: Vec<&'static rustls::SupportedProtocolVersion> = match (
+            tls_cfg.min_version,
+            tls_cfg.max_version,
+        ) {
+            (Some(TlsVersion::Tls13), Some(TlsVersion::Tls12)) => {
+                return Err(CelerError::InvalidConfig(
                         "invalid TLS version bounds: min_version (TLS 1.3) exceeds max_version (TLS 1.2)"
                             .into(),
                     ));
-                }
-                (Some(TlsVersion::Tls13), _) => vec![&rustls::version::TLS13],
-                (_, Some(TlsVersion::Tls12)) => vec![&rustls::version::TLS12],
-                _ => vec![&rustls::version::TLS13, &rustls::version::TLS12],
-            };
+            }
+            (Some(TlsVersion::Tls13), _) => vec![&rustls::version::TLS13],
+            (_, Some(TlsVersion::Tls12)) => vec![&rustls::version::TLS12],
+            _ => vec![&rustls::version::TLS13, &rustls::version::TLS12],
+        };
 
         let builder = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&versions)

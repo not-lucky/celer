@@ -36,7 +36,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-/// Zero-Allocation Hot-Path Gate (see ADR 0002).
+/// Zero-Allocation Hot-Path Gate.
 ///
 /// Executes steady-state keep-alive requests over `LeanConnection` against an in-process
 /// `celer-server` on `127.0.0.1:0` and asserts `0` heap allocations on the client hot path.

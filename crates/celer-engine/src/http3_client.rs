@@ -18,7 +18,9 @@ pub mod quic {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| CelerError::InvalidConfig(format!("invalid QUIC TLS version config: {e}")))?;
+            .map_err(|e| {
+                CelerError::InvalidConfig(format!("invalid QUIC TLS version config: {e}"))
+            })?;
 
         let mut rustls_cfg = if tls_cfg.insecure {
             builder
@@ -27,7 +29,9 @@ pub mod quic {
                 .with_no_client_auth()
         } else {
             let root_store = load_root_cert_store(tls_cfg)?;
-            builder.with_root_certificates(root_store).with_no_client_auth()
+            builder
+                .with_root_certificates(root_store)
+                .with_no_client_auth()
         };
         rustls_cfg.alpn_protocols = vec![b"h3".to_vec()];
 

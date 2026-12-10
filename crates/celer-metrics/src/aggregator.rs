@@ -514,7 +514,7 @@ pub fn evaluate_verdict(
     }
 }
 
-/// Automated Plain-English Root-Cause Verdict Engine (see ADR 0004).
+/// Automated Plain-English Root-Cause Verdict Engine.
 fn diagnose_bottleneck(report: &RunReport, generator_saturated: bool) -> Option<String> {
     if generator_saturated {
         return Some(format!(

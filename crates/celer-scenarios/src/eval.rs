@@ -394,7 +394,9 @@ fn compile_simple_xpath(expr: &str) -> Result<CompiledXPath, CelerError> {
     let cleaned = expr.trim().trim_start_matches('/');
     let parts: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty()).collect();
     let Some(&last) = parts.last() else {
-        return Err(CelerError::ParseError(format!("invalid empty xpath '{expr}'")));
+        return Err(CelerError::ParseError(format!(
+            "invalid empty xpath '{expr}'"
+        )));
     };
     if let Some(attr) = last.strip_prefix('@') {
         let Some(tag) = parts.len().checked_sub(2).and_then(|i| parts.get(i)) else {

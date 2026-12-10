@@ -227,7 +227,9 @@ async fn execute_run(args: &RunArgs, cancel: CancellationToken) -> Result<i32, C
             method: step.method.clone(),
             target_url: redact_url(&step.url, config.redact_secrets),
             headers: step.headers.clone(),
-            protocol: if config.protocol.http3 || config.engine_mode == celer_core::EngineMode::Http3 {
+            protocol: if config.protocol.http3
+                || config.engine_mode == celer_core::EngineMode::Http3
+            {
                 "HTTP/3".into()
             } else if config.protocol.http2 {
                 "HTTP/2".into()
@@ -581,7 +583,7 @@ fn write_sidecar_outputs(
     Ok(())
 }
 
-/// Graceful double-Ctrl-C handler (see ADR 0005):
+/// Graceful double-Ctrl-C handler:
 /// 1st SIGINT cancels dispatch and drains in-flight requests to render a partial report (exit 3);
 /// 2nd SIGINT aborts immediately.
 fn spawn_double_ctrl_c_handler(cancel: CancellationToken) {

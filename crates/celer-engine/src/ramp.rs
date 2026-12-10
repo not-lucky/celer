@@ -63,7 +63,7 @@ pub struct RampReport {
 }
 
 /// Executes automated capacity auto-ramp with optional binary-search refinement (`--refine`)
-/// (see ADR 0007).
+///.
 pub async fn run_capacity_ramp(
     base_config: &RunConfig,
     plan: &ScenarioPlan,

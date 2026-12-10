@@ -2,7 +2,7 @@ use celer_core::CelerError;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Auto-detected input mode (see ADR 0007).
+/// Auto-detected input mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectedInput {
     Url(String),

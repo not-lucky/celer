@@ -259,7 +259,7 @@ async fn ws_metrics_handler(
 }
 
 async fn handle_ws_client(mut socket: WebSocket, hub: WebUiHub) {
-    let mut tick = tokio::time::interval(Duration::from_millis(250)); // 4 Hz cadence (see ADR 0010)
+    let mut tick = tokio::time::interval(Duration::from_millis(250)); // 4 Hz cadence
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {

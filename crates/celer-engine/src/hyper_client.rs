@@ -1022,15 +1022,13 @@ impl SharedH2Connection {
             if sender.is_none() && want_more {
                 let mut conn_phases = PhaseTimings::default();
                 let t0 = clock.raw();
-                let sender_res = match tokio::time::timeout(
-                    timeout,
-                    self.get_sender(clock, &mut conn_phases),
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => Err(TransportErrorKind::Timeout),
-                };
+                let sender_res =
+                    match tokio::time::timeout(timeout, self.get_sender(clock, &mut conn_phases))
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(TransportErrorKind::Timeout),
+                    };
                 match sender_res {
                     Ok(pair) => {
                         sender = Some(pair);

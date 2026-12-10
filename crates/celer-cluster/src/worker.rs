@@ -45,7 +45,9 @@ pub async fn run_worker_once(
         let mut last_err = None;
         let mut connected = None;
         for attempt in 0..20 {
-            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(cfg.coordinator)).await {
+            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(cfg.coordinator))
+                .await
+            {
                 Ok(Ok(s)) => {
                     connected = Some(s);
                     break;

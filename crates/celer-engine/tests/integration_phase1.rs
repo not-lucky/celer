@@ -667,7 +667,8 @@ async fn follow_redirects_follows_multi_hop_chain_to_200() {
     });
 
     let url = Url::parse(&format!("http://{addr}/hop1")).unwrap();
-    let plan = ScenarioPlan::single_request(http::Method::GET, url, vec![], Bytes::new(), true).unwrap();
+    let plan =
+        ScenarioPlan::single_request(http::Method::GET, url, vec![], Bytes::new(), true).unwrap();
     let mut cfg = RunConfig::default();
     cfg.load_model = LoadModel::ClosedLoop {
         concurrency: 2,
@@ -679,7 +680,13 @@ async fn follow_redirects_follows_multi_hop_chain_to_200() {
 
     let engine = CelerEngine::new();
     let report = engine
-        .run(&cfg, &plan, &NoopMetricsSink, &LiveControl::new(0.0, 2), CancellationToken::new())
+        .run(
+            &cfg,
+            &plan,
+            &NoopMetricsSink,
+            &LiveControl::new(0.0, 2),
+            CancellationToken::new(),
+        )
         .await
         .expect("redirect run should succeed");
 
@@ -729,7 +736,8 @@ async fn lean_http1_decompress_gzip_content_length_and_corrupt_error() {
     });
 
     let url = Url::parse(&format!("http://{addr}/gzip")).unwrap();
-    let plan = ScenarioPlan::single_request(http::Method::GET, url, vec![], Bytes::new(), true).unwrap();
+    let plan =
+        ScenarioPlan::single_request(http::Method::GET, url, vec![], Bytes::new(), true).unwrap();
     let mut cfg = RunConfig::default();
     cfg.load_model = LoadModel::ClosedLoop {
         concurrency: 1,
@@ -743,7 +751,13 @@ async fn lean_http1_decompress_gzip_content_length_and_corrupt_error() {
 
     let engine = CelerEngine::new();
     let report = engine
-        .run(&cfg, &plan, &NoopMetricsSink, &LiveControl::new(0.0, 1), CancellationToken::new())
+        .run(
+            &cfg,
+            &plan,
+            &NoopMetricsSink,
+            &LiveControl::new(0.0, 1),
+            CancellationToken::new(),
+        )
         .await
         .expect("gzip decompress run succeeded");
     srv.await.unwrap();

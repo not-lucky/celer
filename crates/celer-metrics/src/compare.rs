@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 /// Default deterministic seed for reproducible bootstrap confidence intervals.
 pub const DEFAULT_BOOTSTRAP_SEED: u64 = 0xCE1E_2026_0002;
-/// Default number of bootstrap resamples (`B = 1000`, see ADR 0006).
+/// Default number of bootstrap resamples (`B = 1000`).
 pub const DEFAULT_BOOTSTRAP_RESAMPLES: usize = 1000;
 /// Maximum stratified sample size drawn from an `HdrHistogram` for Mann-Whitney U and bootstrap.
 const MAX_STRATIFIED_SAMPLES: usize = 2000;
@@ -972,10 +972,12 @@ fn bootstrap_quantile_cis(
             let mut off2 = 0usize;
             for qi in 0..quantiles.len() {
                 let target1 = idxs1[qi];
-                let (_, &mut q1, _) = buf1[off1..].select_nth_unstable_by(target1 - off1, f64::total_cmp);
+                let (_, &mut q1, _) =
+                    buf1[off1..].select_nth_unstable_by(target1 - off1, f64::total_cmp);
                 off1 = target1;
                 let target2 = idxs2[qi];
-                let (_, &mut q2, _) = buf2[off2..].select_nth_unstable_by(target2 - off2, f64::total_cmp);
+                let (_, &mut q2, _) =
+                    buf2[off2..].select_nth_unstable_by(target2 - off2, f64::total_cmp);
                 off2 = target2;
                 deltas[qi].push(q2 - q1);
             }
@@ -1372,7 +1374,8 @@ mod tests {
         let p_inf = mann_whitney_u_p_value(&[1.0, f64::INFINITY], &[2.0, f64::INFINITY]);
         assert!((0.0..=1.0).contains(&p_inf));
 
-        let p_neg_inf = mann_whitney_u_p_value(&[f64::NEG_INFINITY, 1.0], &[f64::NEG_INFINITY, 2.0]);
+        let p_neg_inf =
+            mann_whitney_u_p_value(&[f64::NEG_INFINITY, 1.0], &[f64::NEG_INFINITY, 2.0]);
         assert!((0.0..=1.0).contains(&p_neg_inf));
 
         let p_nan = mann_whitney_u_p_value(&[1.0, f64::NAN, 3.0], &[2.0, 4.0]);

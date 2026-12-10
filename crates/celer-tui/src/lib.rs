@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Determines whether interactive TUI mode should activate (see ADR 0006).
+/// Determines whether interactive TUI mode should activate.
 pub fn should_enable_tui(no_tui: bool, json_stdout: bool) -> bool {
     if no_tui || json_stdout {
         return false;

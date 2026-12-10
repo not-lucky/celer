@@ -13,7 +13,7 @@ use url::Url;
 const MAX_SERIES_POINTS: usize = 300;
 const MAX_INSPECTOR_ITEMS: usize = 256;
 
-/// Active TUI tab (see ADR 0006).
+/// Active TUI tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
     TimeSeries = 0,

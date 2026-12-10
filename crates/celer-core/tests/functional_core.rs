@@ -426,8 +426,14 @@ fn guardrails_tighten_disjoint_sets_deny_all_and_asymmetric_wildcard() {
     };
     g1.tighten_with(&g2);
     assert!(!g1.deny_all);
-    assert!(g1.validate_url(&Url::parse("https://api.staging.internal/").unwrap()).is_ok());
-    assert!(g1.validate_url(&Url::parse("https://other.staging.internal/").unwrap()).is_err());
+    assert!(
+        g1.validate_url(&Url::parse("https://api.staging.internal/").unwrap())
+            .is_ok()
+    );
+    assert!(
+        g1.validate_url(&Url::parse("https://other.staging.internal/").unwrap())
+            .is_err()
+    );
 
     let mut d1 = Guardrails {
         allow_hosts: vec!["a.internal".into()],
@@ -439,8 +445,14 @@ fn guardrails_tighten_disjoint_sets_deny_all_and_asymmetric_wildcard() {
     };
     d1.tighten_with(&d2);
     assert!(d1.deny_all);
-    assert!(d1.validate_url(&Url::parse("https://a.internal/").unwrap()).is_err());
-    assert!(d1.validate_resolved_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)).is_err());
+    assert!(
+        d1.validate_url(&Url::parse("https://a.internal/").unwrap())
+            .is_err()
+    );
+    assert!(
+        d1.validate_resolved_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .is_err()
+    );
 }
 
 #[test]

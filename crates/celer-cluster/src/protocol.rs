@@ -151,7 +151,7 @@ pub fn tokens_match(expected: Option<&str>, provided: Option<&str>) -> bool {
     }
 }
 
-/// Checks major.minor semantic version compatibility (see ADR 0009).
+/// Checks major.minor semantic version compatibility.
 pub fn versions_compatible(coord: &str, worker: &str) -> bool {
     let parse_mm = |v: &str| -> Option<(u64, u64)> {
         let mut parts = v.trim().split('.');

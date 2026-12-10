@@ -340,11 +340,14 @@ paths:
     );
 
     // Hurl HTTP/1.1 status line and '#' inside body
-    let hurl = "POST https://example.com/items\nContent-Type: text/plain\n\n#heading\nHTTP/1.1 201\n";
+    let hurl =
+        "POST https://example.com/items\nContent-Type: text/plain\n\n#heading\nHTTP/1.1 201\n";
     let (hplan, _) = parse_hurl_spec(hurl, true).unwrap();
     assert_eq!(hplan.scenarios[0].steps[0].body.as_ref(), b"#heading");
-    assert!(hplan.scenarios[0].steps[0]
-        .assertions
-        .iter()
-        .any(|a| a.expr == "status == 201"));
+    assert!(
+        hplan.scenarios[0].steps[0]
+            .assertions
+            .iter()
+            .any(|a| a.expr == "status == 201")
+    );
 }
