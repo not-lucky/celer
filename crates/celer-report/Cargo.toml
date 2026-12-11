@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
 description = "Reporting, offline HTML, JUnit XML, CSV, Markdown, JSON Schema, history store, streaming, and Prometheus exporter for Celer"
 
 [dependencies]

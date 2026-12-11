@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
 description = "Scenario parsers (curl, Vegeta, Siege, YAML, Hurl, Nginx/JSON logs, OpenAPI 3.x), bytecode templates, mmap feeders, captures, and assertions for Celer"
 
 [dependencies]

@@ -1230,4 +1230,15 @@ jobs:
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0**, at your option.
+Dual-licensed under **MIT** or **Apache-2.0**, at your option. The full texts are in [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE), and both are included in the prebuilt release archives.
+
+Pick whichever suits you:
+
+- **MIT** ([LICENSE-MIT](LICENSE-MIT)) — one page, no patent grant.
+- **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)) — also grants an express patent license (Section 3) with a patent-retaliation clause.
+
+Either way you may use, copy, modify, merge, publish, distribute, sublicense, and sell Celer, including commercially.
+
+---
+
+Copyright (c) 2026 not-lucky.

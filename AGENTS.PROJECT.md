@@ -6,7 +6,7 @@ Project-specific rules, architecture, toolchain, and verification commands for *
 - **Language / Edition:** Rust `edition = "2024"`, `rust-version = "1.85"`, workspace resolver `3`.
 - **Reproducible Shells (`flake.nix`):**
   - Dev/build/test shell: `nix develop path:. --command ...` (provides `rustc`, `cargo`, `rustfmt`, `clippy`, `pkg-config`, `cmake`).
-- **Build Artifact Location:** Keep `Cargo.lock` untracked/removed if ignored by sync rules, and set `CARGO_TARGET_DIR` outside tight working disks when needed (e.g., `CARGO_TARGET_DIR=/var/tmp/celer-target`; avoid `/tmp` if mounted `noexec`).
+- **Build Artifact Location:** Keep `Cargo.lock` committed for reproducible builds and deterministic CI caching, and set `CARGO_TARGET_DIR` outside tight working disks when needed (e.g., `CARGO_TARGET_DIR=/var/tmp/celer-target`; avoid `/tmp` if mounted `noexec`).
 - **Release Profile (`Cargo.toml`):** Hybrid size/speed profile — global `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, with `opt-level = 3` explicitly pinned on hot-path crates:
   - `celer-engine`, `celer-metrics`, `celer-scenarios`, `celer-server`, `httparse`, `memchr`, `hdrhistogram`, `tokio`, `hyper`, `h2`, `flate2`, `miniz_oxide`, `bytes`, `mio`, `quanta`, `socket2`, `rustls`, `tokio-rustls`, `crc32fast`, `simd-adler32`.
 - **Workspace Lints:** `unsafe_op_in_unsafe_fn = "warn"`, `unused_qualifications = "warn"`, `clippy::undocumented_unsafe_blocks = "warn"`. Every `unsafe` block must carry an explicit `// SAFETY:` comment.

@@ -647,9 +647,10 @@ async fn follow_redirects_follows_multi_hop_chain_to_200() {
                     let Ok((mut sock, _)) = accepted else { break };
                     tokio::spawn(async move {
                         let mut buf = [0u8; 2048];
-                        loop {
-                            let Ok(n) = sock.read(&mut buf).await else { break };
-                            if n == 0 { break; }
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
                             let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
                             let resp: &[u8] = if req.starts_with("GET /hop1 ") {
                                 b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
@@ -658,7 +659,9 @@ async fn follow_redirects_follows_multi_hop_chain_to_200() {
                             } else {
                                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
                             };
-                            if sock.write_all(resp).await.is_err() { break; }
+                            if sock.write_all(resp).await.is_err() {
+                                break;
+                            }
                         }
                     });
                 }
@@ -669,13 +672,15 @@ async fn follow_redirects_follows_multi_hop_chain_to_200() {
     let url = Url::parse(&format!("http://{addr}/hop1")).unwrap();
     let plan =
         ScenarioPlan::single_request(http::Method::GET, url, vec![], Bytes::new(), true).unwrap();
-    let mut cfg = RunConfig::default();
-    cfg.load_model = LoadModel::ClosedLoop {
-        concurrency: 2,
-        think_time: None,
+    let mut cfg = RunConfig {
+        load_model: LoadModel::ClosedLoop {
+            concurrency: 2,
+            think_time: None,
+        },
+        max_requests: Some(10),
+        duration: None,
+        ..Default::default()
     };
-    cfg.max_requests = Some(10);
-    cfg.duration = None;
     cfg.protocol.follow_redirects = 5;
 
     let engine = CelerEngine::new();
@@ -738,15 +743,17 @@ async fn lean_http1_decompress_gzip_content_length_and_corrupt_error() {
     let url = Url::parse(&format!("http://{addr}/gzip")).unwrap();
     let plan =
         ScenarioPlan::single_request(http::Method::GET, url, vec![], Bytes::new(), true).unwrap();
-    let mut cfg = RunConfig::default();
-    cfg.load_model = LoadModel::ClosedLoop {
-        concurrency: 1,
-        think_time: None,
+    let mut cfg = RunConfig {
+        load_model: LoadModel::ClosedLoop {
+            concurrency: 1,
+            think_time: None,
+        },
+        duration: None,
+        max_requests: Some(8),
+        threads: Some(1),
+        engine_mode: EngineMode::LeanHttp1,
+        ..Default::default()
     };
-    cfg.duration = None;
-    cfg.max_requests = Some(8);
-    cfg.threads = Some(1);
-    cfg.engine_mode = EngineMode::LeanHttp1;
     cfg.protocol.decompress = true;
 
     let engine = CelerEngine::new();

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
 description = "Interactive ratatui terminal dashboard with live scaling, bookmarks, heatmap, and curl export for Celer"
 
 [dependencies]

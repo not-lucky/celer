@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
 description = "Thread-per-core HTTP/1.1, HTTP/2, HTTP/3, io_uring, scenario runner, capacity ramp, and TSC pacing engine for Celer"
 
 [dependencies]

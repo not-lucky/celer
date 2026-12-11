@@ -3,7 +3,16 @@ name: CI
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE*'
+      - 'celer.toml.example'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE*'
+      - 'celer.toml.example'
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -15,54 +24,65 @@ env:
   RUSTFLAGS: "-C debuginfo=0"
 
 jobs:
-  fmt:
-    name: Format
+  ci:
+    name: Format, Clippy & Test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Ensure build dependencies
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
+          fi
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-workspace"
+          cache-on-failure: true
+
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  test:
-    name: Test
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace -- --test-threads=2
 
+      - name: Smoke test CLI binary
+        run: cargo run --quiet -p celer-cli -- --version
+
   build-release:
     name: Release Build Check
+    if: github.event_name == 'workflow_dispatch'
+    needs: [ci]
     runs-on: ubuntu-24.04
-    needs: [fmt, clippy, test]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
+
+      - name: Ensure build dependencies
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
+          fi
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-release-check"
+          cache-on-failure: true
+
       - name: Build release binary
         run: cargo build --release -p celer-cli
+
       - name: Smoke test binary
         run: ./target/release/celer --version

@@ -5,6 +5,7 @@ on:
     branches: [main, master]
     paths:
       - Cargo.toml
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -30,6 +31,7 @@ jobs:
       - name: Detect workspace version bump
         id: check
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
           CURRENT_SHA: ${{ github.sha }}
         run: |
@@ -60,7 +62,8 @@ jobs:
                   raise ValueError(f"Invalid semver version in Cargo.toml: {ver!r}")
               return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) or ""
 
-          before_sha = os.environ["BEFORE_SHA"]
+          event_name = os.environ["EVENT_NAME"]
+          before_sha = os.environ.get("BEFORE_SHA", "")
           current_sha = os.environ["CURRENT_SHA"]
           zero_sha = "0" * 40
 
@@ -73,31 +76,32 @@ jobs:
           cur_parsed = parse_semver(current_version)
           tag = f"v{current_version}"
 
-          if before_sha == zero_sha:
-              print(f"Initial branch push at {current_version} (not a version bump); skipping release.")
-              write_output("should_release", "false")
-              raise SystemExit(0)
+          if event_name != "workflow_dispatch":
+              if not before_sha or before_sha == zero_sha:
+                  print(f"Initial branch push at {current_version} (not a version bump); skipping release.")
+                  write_output("should_release", "false")
+                  raise SystemExit(0)
 
-          previous_version = read_version_at(before_sha)
-          if not previous_version:
-              print("Previous commit had no [workspace.package].version; skipping release.")
-              write_output("should_release", "false")
-              raise SystemExit(0)
+              previous_version = read_version_at(before_sha)
+              if not previous_version:
+                  print("Previous commit had no [workspace.package].version; skipping release.")
+                  write_output("should_release", "false")
+                  raise SystemExit(0)
 
-          prev_parsed = parse_semver(previous_version)
+              prev_parsed = parse_semver(previous_version)
 
-          if current_version == previous_version:
-              print(f"Cargo.toml changed without version bump (still {current_version}); skipping release.")
-              write_output("should_release", "false")
-              raise SystemExit(0)
+              if current_version == previous_version:
+                  print(f"Cargo.toml changed without version bump (still {current_version}); skipping release.")
+                  write_output("should_release", "false")
+                  raise SystemExit(0)
 
-          # Ensure version actually increased (major, minor, patch, or prerelease -> stable)
-          cur_key = (cur_parsed[0], cur_parsed[1], cur_parsed[2], 1 if cur_parsed[3] == "" else 0, cur_parsed[3])
-          prev_key = (prev_parsed[0], prev_parsed[1], prev_parsed[2], 1 if prev_parsed[3] == "" else 0, prev_parsed[3])
-          if cur_key <= prev_key:
-              print(f"Version did not increase ({previous_version} -> {current_version}); skipping release.")
-              write_output("should_release", "false")
-              raise SystemExit(0)
+              # Ensure version actually increased (major, minor, patch, or prerelease -> stable)
+              cur_key = (cur_parsed[0], cur_parsed[1], cur_parsed[2], 1 if cur_parsed[3] == "" else 0, cur_parsed[3])
+              prev_key = (prev_parsed[0], prev_parsed[1], prev_parsed[2], 1 if prev_parsed[3] == "" else 0, prev_parsed[3])
+              if cur_key <= prev_key:
+                  print(f"Version did not increase ({previous_version} -> {current_version}); skipping release.")
+                  write_output("should_release", "false")
+                  raise SystemExit(0)
 
           # Check if tag already exists
           tag_check = subprocess.run(
@@ -111,7 +115,7 @@ jobs:
               raise SystemExit(0)
 
           is_prerelease = "true" if cur_parsed[3] else "false"
-          print(f"Version bump detected: {previous_version} -> {current_version} (tag={tag}, prerelease={is_prerelease})")
+          print(f"Release approved for {current_version} (tag={tag}, prerelease={is_prerelease}, trigger={event_name})")
           write_output("should_release", "true")
           write_output("version", current_version)
           write_output("tag", tag)
@@ -135,11 +139,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
+      - name: Ensure build dependencies
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -147,7 +155,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: "release-${{ matrix.target }}"
+          cache-on-failure: true
 
       - name: Build release binary
         run: cargo build --release -p celer-cli --target ${{ matrix.target }}
@@ -161,8 +170,13 @@ jobs:
           cp "target/${{ matrix.target }}/release/celer" dist/stage/celer
           cp README.md dist/stage/README.md
           cp celer.toml.example dist/stage/celer.toml.example
+          # Ship both license texts: MIT requires the notice to accompany
+          # every copy of the software, and the Apache-2.0 option requires
+          # recipients of the binary to receive a copy of that license.
+          cp LICENSE-MIT dist/stage/LICENSE-MIT
+          cp LICENSE-APACHE dist/stage/LICENSE-APACHE
           ARCHIVE="celer-linux-${{ matrix.arch }}.tar.gz"
-          tar -czf "dist/${ARCHIVE}" -C dist/stage celer README.md celer.toml.example
+          tar -czf "dist/${ARCHIVE}" -C dist/stage celer README.md celer.toml.example LICENSE-MIT LICENSE-APACHE
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
           rm -rf dist/stage
 
@@ -181,8 +195,6 @@ jobs:
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -204,6 +216,7 @@ jobs:
         run: |
           ARGS=(
             release create "${TAG}"
+            --repo "${{ github.repository }}"
             --target "${{ github.sha }}"
             --title "Celer ${TAG}"
             --generate-notes
